@@ -1,0 +1,87 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>DiffSheet JS self-test</title></head>
+<body><pre id="out">RUNNING</pre>
+<script src="../app.js"></script>
+<script>
+// Fixtures embedded (no fetch/XHR): runs from file:// with no flags.
+// Fixture payloads injected by tests/browser_test.py as window.__B64 (generated fresh with openpyxl;
+// nothing binary in the repo). Runs from file:// with no fetch/XHR.
+const B64 = window.__B64 || (() => { throw new Error("selftest needs window.__B64: run it via tests/browser_test.py"); })();
+const CSV = {"old": "id,name,price,qty\n1,apple,1.25,10\n2,banana,0.50,20\n3,cherry,3.00,5\n", "new": "id,name,price,qty\n1,apple,1.25,10\n2,banana,0.75,20\n4,date,2.10,3\n", "eu": "id,rate\n1,\"0,001\"\n2,\"1,25\"\n", "dot": "id,rate\n1,0.001\n2,1.25\n"};
+function b64bytes(s) { return Uint8Array.from(atob(s), c => c.charCodeAt(0)); }
+const lines = [];
+const t = (name, cond) => { lines.push((cond ? "PASS " : "FAIL ") + name); document.getElementById("out").textContent = lines.join("\n"); };
+try {
+  const o = readTable("old.csv", parseCSV(CSV.old).grid, "");
+  const n = readTable("new.csv", parseCSV(CSV.new).grid, "");
+  const d1 = diffTables(o, n, ["id"], 0, [], "auto");
+  t("csv: 1 added", d1.added.length === 1 && keyText(d1.added[0][0]) === "4");
+  t("csv: 1 removed", d1.removed.length === 1);
+  t("csv: 1 changed with delta 0.25", d1.changed.length === 1 && Math.abs(d1.changed[0].cells[0].delta - 0.25) < 1e-12);
+
+  const xo = tableFromXlsx(b64bytes(B64["old.xlsx"]));
+  const xn = tableFromXlsx(b64bytes(B64["new.xlsx"]));
+  t("xlsx: header", JSON.stringify(xo.grid[0]) === '["id","name","price","qty"]');
+  t("xlsx: 4 rows", xo.grid.length === 4 && xo.grid[1][1] === "apple");
+  const xs = tableFromXlsx(b64bytes(B64["old_stored.xlsx"]));
+  t("xlsx stored entry", xs.grid.length === 4 && xs.grid[3][1] === "cherry");
+  const d2 = diffTables(readTable("old.xlsx", xo.grid, ""), readTable("new.xlsx", xn.grid, ""), ["id"], 0, [], "auto");
+  t("xlsx diff == csv diff", d2.added.length === 1 && d2.removed.length === 1 && d2.changed.length === 1);
+
+  const eo = readTable("old_eu.csv", parseCSV(CSV.eu).grid, "");
+  const en = readTable("new_dot.csv", parseCSV(CSV.dot).grid, "");
+  const d3 = diffTables(eo, en, ["id"], 0, [], "auto");
+  t("decimal-comma auto: identical", !d3.added.length && !d3.removed.length && !d3.changed.length);
+  t("decimal-comma warning listed", d3.dcCols.includes("rate"));
+
+  const d4 = diffTables(o, n, ["id"], 0.3, [], "auto");
+  t("tolerance absorbs 0.25 change", d4.changed.length === 0);
+  const evil = readTable("e.csv", parseCSV('id,name\n1,<script>alert(1)</' + 'script>\n').grid, "");
+  const evil2 = readTable("e2.csv", parseCSV("id,name\n1,x\n").grid, "");
+  const rep = buildReportBody(diffTables(evil, evil2, ["id"], 0, [], "auto"), "e.csv", "e2.csv", true);
+  t("report escapes html", !rep.includes("<script>alert(1)</" + "script>") && rep.includes("&lt;script&gt;"));
+  t("standalone report has doctype+css", rep.startsWith("<!doctype html>") && rep.includes("--addbg"));
+
+  // cyber v0.1.1 regression checks
+  const findSig = (b, sig) => { for (let i = 0; i + sig.length <= b.length; i++) { if (sig.every((v, k) => b[i + k] === v)) return i; } throw new Error("sig not found"); };
+  try { inflate(new Uint8Array(0), 100); t("inflate truncated throws (HIGH)", false); }
+  catch (e) { t("inflate truncated throws (HIGH)", /truncated deflate stream/.test(e.message)); }
+  try { inflate(new Uint8Array([0x01, 0x05, 0x00, 0xfa, 0xff, 104, 101, 108, 108, 111]), 2); t("inflate oversize output throws (HIGH)", false); }
+  catch (e) { t("inflate oversize output throws (HIGH)", /larger than the zip header/.test(e.message)); }
+  { const b = b64bytes(B64["old.xlsx"]); const i = findSig(b, [0x50, 0x4b, 0x01, 0x02]); b[i + 10] = 99; b[i + 11] = 0;
+    try { unzip(b); t("unknown compression method throws (HIGH)", false); }
+    catch (e) { t("unknown compression method throws (HIGH)", /unsupported compression method 99/.test(e.message)); } }
+  { const b = b64bytes(B64["old.xlsx"]); const i = findSig(b, [0x50, 0x4b, 0x01, 0x02]); b[i + 8] |= 1;
+    try { unzip(b); t("encrypted entry throws (L4)", false); }
+    catch (e) { t("encrypted entry throws (L4)", /encrypted zip entries/.test(e.message)); } }
+  { const g = parseCSV("a\n" + "1\n".repeat(300001));
+    t("csv row cap with note (M1)", g.grid.length <= 200002 && g.note.includes("Only the first")); }
+  { const wide = "a,b\n" + (Array(600).fill("x").join(",") + "\n").repeat(50);
+    const g = parseCSV(wide);
+    t("csv running-width cell accounting (M1)", g.grid.length === 51); }   // 50 rows x 600 cells fits the cap; width is tracked
+  { const g = parseCSV("rate\n0,001\n0,002\n");
+    t("decimal-comma delimiter heuristic (M2)", JSON.stringify(g.grid) === '[["rate"],["0,001"],["0,002"]]'); }
+  { let msg = ""; try { colIndex("ZZZ1"); } catch (e) { msg = e.message; }
+    t("column ref beyond 1000 is a clean error (L4)", /more than 1,000 columns/.test(msg)); }
+  { let ok = true; try { parseXml("<r><parsererror>x</parsererror></r>", "t"); } catch (e) { ok = false; }
+    t("parsererror content is not a failure (L4)", ok); }
+  { let threw = false; try { parseXml("<r><open>", "t"); } catch (e) { threw = true; }
+    t("real bad XML still fails (L4)", threw); }
+  { const g = parseCSV('a,b\n1,2');   // no trailing newline, multi-column
+    t("final flush keeps the last cell (cyber M)", JSON.stringify(g.grid) === '[["a","b"],["1","2"]]'); }
+  { const g = parseCSV('a\n1');       // no trailing newline, single column: the whole last row was lost
+    t("final flush keeps a one-column last row (cyber M)", JSON.stringify(g.grid) === '[["a"],["1"]]'); }
+  { const g = parseCSV('a\n"x"');    // quoted final cell, no newline
+    t("final flush keeps a quoted final cell (cyber M)", JSON.stringify(g.grid) === '[["a"],["x"]]'); }
+  { const g = parseCSV('a\n1\n');    // trailing newline: unchanged behavior, no phantom row
+    t("trailing newline adds no phantom row (cyber M)", JSON.stringify(g.grid) === '[["a"],["1"]]'); }
+  { t("malformed commas refused, not stripped (numparse)", num("1,2,3") === null && num("1,2,3", true) === null && num("1,23,456") === null); }
+  { t("underflow to zero refused (numparse)", num("1e-999") === null && num("-1e-999") === null); }
+  { t("known comma shapes still parse (numparse)", num("0,001") === 0.001 && num("1,234") === 1234 && num("1.234,56") === 1234.56 && num("1,25", true) === 1.25); }
+} catch (e) {
+  lines.push("FAIL exception: " + (e && e.message));
+}
+lines.push(lines.some(l => l.startsWith("FAIL")) ? "RESULT: FAIL" : "RESULT: ALL PASS");
+document.getElementById("out").textContent = lines.join("\n");
+</script>
+</body></html>
