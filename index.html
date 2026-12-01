@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DiffSheet - compare two CSV/XLSX files</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="page">
+  <h1>DiffSheet</h1>
+  <p class="sub">Key-based diff of two CSV or XLSX files: added, removed and changed rows, cell-level changes, schema changes, numeric deltas.</p>
+  <div class="panel">
+    <div class="frow">
+      <label class="field">Old file (CSV / XLSX)<input type="file" id="fileOld" accept=".csv,.tsv,.txt,.xlsx,.xlsm"></label>
+      <label class="field">Sheet (old, XLSX only)<input type="text" id="sheetOld" placeholder="first sheet"></label>
+    </div>
+    <div class="frow">
+      <label class="field">New file (CSV / XLSX)<input type="file" id="fileNew" accept=".csv,.tsv,.txt,.xlsx,.xlsm"></label>
+      <label class="field">Sheet (new, XLSX only)<input type="text" id="sheetNew" placeholder="first sheet"></label>
+    </div>
+    <div class="frow">
+      <label class="field">Key column(s), comma-separated<input type="text" id="key" placeholder="id" value="id"></label>
+      <label class="field">Number tolerance<input type="number" id="tol" value="0" min="0" step="any"></label>
+      <label class="field">Ignore columns<input type="text" id="ignore" placeholder="updated_at, notes"></label>
+      <label class="field">Decimal mark<select id="decimal">
+        <option value="auto" selected>auto (per column)</option>
+        <option value="comma">comma (1,25 = 1.25)</option>
+        <option value="dot">dot (1.25)</option>
+      </select></label>
+    </div>
+    <div class="actions">
+      <button id="compare">Compare</button>
+      <button id="demo" class="ghost">Try demo data</button>
+      <button id="download" class="ghost" style="display:none">Download HTML report</button>
+    </div>
+    <p id="err"></p>
+    <p class="privacy">Files are read in your browser and compared on this device. Nothing is uploaded anywhere.</p>
+  </div>
+</div>
+<div class="page"><div id="result" class="wrap"></div></div>
+<script src="app.js"></script>
+</body>
+</html>
