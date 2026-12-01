@@ -1,0 +1,64 @@
+# DiffSheet
+
+Key-based diff of two CSV or XLSX files. It matches rows by a key column (or several), and reports added rows, removed rows, changed rows down to the single cell, schema changes (added/removed columns), and numeric deltas. One self-contained HTML report comes out. Everything runs locally; nothing is uploaded.
+
+Two ways to use it, same rules:
+
+- **CLI** (`diffsheet.py`): Python 3.10+, standard library only, no installs.
+- **Browser page** (`index.html`): pure JavaScript, no libraries, no server. Open the file, pick two files, compare. Files are read in your browser and never leave the device. It even reads XLSX on its own (a small built-in ZIP/inflate reader), so nothing needs a network.
+
+## CLI
+
+```
+python3 diffsheet.py old.csv new.xlsx --key id -o report.html
+python3 diffsheet.py a.csv b.csv --key region,sku --tolerance 0.01 --ignore updated_at,notes
+python3 diffsheet.py a.csv b.csv --key id --decimal comma      # force 1,25 = 1.25
+```
+
+- `--key col1,col2` (required): column(s) that identify a row. Must be unique in each file; duplicates stop the run with the offending keys listed.
+- `--tolerance 0.01`: numbers closer than this count as equal (default 0). Deltas are still shown for real changes.
+- `--ignore col1,col2`: skip these columns completely.
+- `--decimal auto|comma|dot`: how to read `1,234` vs `1,25`. Auto decides per column (a full thousands pattern is thousands; anything else is a decimal comma), and the report names every column read as decimal-comma so you can check.
+- `--sheet name`: pick the sheet for XLSX inputs (default: first sheet).
+- Exit code: **1** when the files differ, **0** when identical, **2** on errors (missing key, duplicate keys, unreadable file).
+
+The text summary goes to stdout; the HTML report has the details: summary counts, schema changes, changed rows with old/new values and signed deltas, then full added and removed rows.
+
+## What counts as a change
+
+- Rows match by key, in any order. Reordered rows or reordered columns are not changes; columns are matched by name.
+- A value present in one file and blank in the other is a change; two different spellings of blank are not.
+- Numbers compare as numbers (both locales read), so `1.25` equals `1,25` under auto; other values compare as exact text.
+- A column that exists in only one file is a schema change, not one change per row.
+
+## Limits
+
+- Inputs are capped at 50 MB per file, 200,000 rows, 2,000,000 cells, 1,000 columns, 5,000 characters per cell. Anything cut is named in the report, never silent.
+- Each report section shows at most 1,000 rows and says so; the summary counts always cover everything.
+- Duplicate headers are renamed (`price`, `price_2`) with a note.
+- A 100,000-row diff takes about 2 seconds (Python 3.10, ordinary container).
+
+## Screenshots
+
+![Report](docs/01-light-report.svg)
+![Mobile](docs/02-mobile-report.svg)
+
+## Tests
+
+```
+python3 test.py                  # 24 unit tests (change types, duplicates, reordering, BOM, locales, timing, escaping, exit codes)
+python3 tests/browser_test.py    # drives the JS page in headless Chrome: JS self-test, demo render, screenshots
+```
+
+The browser test needs Chrome and `pip install websocket-client`. The JS self-test alone can also be opened directly: `tests/selftest.html` (fixtures are embedded; it prints PASS lines).
+
+## Files
+
+- `diffsheet.py` — CLI + diff engine + HTML report
+- `index.html`, `app.js`, `app.css` — the browser page
+- `test.py`, `tests/` — tests and fixtures
+- `sample/` — two small product files to try
+
+## License
+
+MIT (see LICENSE). Sample data is synthetic.
