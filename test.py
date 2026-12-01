@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""DiffSheet tests: python3 test.py"""
+import io, time, unittest, zipfile, contextlib
+import diffsheet as d
+
+
+def csv_bytes(text):
+    return text.encode("utf-8")
+
+
+def table(text, name="f.csv"):
+    return d.read_table(name, csv_bytes(text))
+
+
+def xlsx_bytes(rows):
+    """XLSX fixture built fresh with openpyxl (shared-strings storage): no binary fixtures in the repo."""
+    import openpyxl
+    wb = openpyxl.Workbook(); ws = wb.active
+    for row in rows: ws.append(row)
+    buf = io.BytesIO(); wb.save(buf)
+    return buf.getvalue()
+
+
+def xlsx_inline_bytes(rows):
+    """Minimal XLSX fixture: one sheet, inline strings and numbers (the other storage flavor)."""
+    esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    parts = ['<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>']
+    for i, row in enumerate(rows):
+        parts.append(f'<row r="{i + 1}">')
+        for j, v in enumerate(row):
+            ref = chr(65 + j) + str(i + 1)
+            if isinstance(v, (int, float)):
+                parts.append(f'<c r="{ref}"><v>{v}</v></c>')
+            else:
+                parts.append(f'<c r="{ref}" t="inlineStr"><is><t>{esc(v)}</t></is></c>')
+        parts.append("</row>")
+    parts.append("</sheetData></worksheet>")
+    sheet = "".join(parts).encode()
+    M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    wb = f'<workbook xmlns="{M}" xmlns:r="{R}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'.encode()
+    rels = b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x" Target="worksheets/sheet1.xml"/></Relationships>'
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("xl/workbook.xml", wb)
+        z.writestr("xl/_rels/workbook.xml.rels", rels)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+    return buf.getvalue()
+
+
+OLD = "id,name,price,qty\n1,apple,1.25,10\n2,banana,0.50,20\n3,cherry,3.00,5\n"
+
+
+class DiffTests(unittest.TestCase):
+    def diff(self, old_text=OLD, new_text=OLD, **kw):
+        kw.setdefault("keys", ["id"])
+        return d.diff_tables(table(old_text, "old.csv"), table(new_text, "new.csv"), **kw)
+
+    def test_identical(self):
+        r = self.diff()
+        self.assertFalse(d.is_different(r))
+        self.assertEqual((r["added"], r["removed"], r["changed"]), ([], [], []))
+
+    def test_added_rows(self):
+        r = self.diff(new_text=OLD + "4,date,2.10,3\n")
+        self.assertEqual(len(r["added"]), 1)
+        self.assertEqual(d.key_text(r["added"][0][0]), "4")
+        self.assertEqual(r["added"][0][1][:2], ["4", "date"])
+
+    def test_removed_rows(self):
+        r = self.diff(new_text="id,name,price,qty\n1,apple,1.25,10\n3,cherry,3.00,5\n")
+        self.assertEqual(len(r["removed"]), 1)
+        self.assertEqual(d.key_text(r["removed"][0][0]), "2")
+
+    def test_changed_cells_and_delta(self):
+        r = self.diff(new_text="id,name,price,qty\n1,apple,1.25,10\n2,banana,0.75,20\n3,cherry,3.00,4\n")
+        self.assertEqual(len(r["changed"]), 2)
+        by_key = {d.key_text(c["key"]): c["cells"] for c in r["changed"]}
+        self.assertEqual(by_key["2"][0]["col"], "price")
+        self.assertAlmostEqual(by_key["2"][0]["delta"], 0.25)
+        self.assertEqual(by_key["3"][0]["delta"], -1)
+
+    def test_schema_added_column(self):
+        r = self.diff(new_text="id,name,price,qty,tax\n1,apple,1.25,10,0.1\n2,banana,0.50,20,0.1\n3,cherry,3.00,5,0.2\n")
+        self.assertEqual(r["added_cols"], ["tax"])
+        self.assertEqual(r["removed_cols"], [])
+        self.assertEqual(r["changed"], [])   # a column only in the new file is a schema change, not 3 changed rows
+
+    def test_schema_removed_column(self):
+        r = self.diff(new_text="id,name,price\n1,apple,1.25\n2,banana,0.50\n3,cherry,3.00\n")
+        self.assertEqual(r["removed_cols"], ["qty"])
+
+    def test_duplicate_keys_loud(self):
+        with self.assertRaisesRegex(ValueError, "duplicate key.*old"):
+            self.diff(old_text=OLD + "1,apple2,9.99,1\n")
+        with self.assertRaisesRegex(ValueError, "duplicate key.*new"):
+            self.diff(new_text=OLD + "2,banana2,9.99,1\n")
+
+    def test_reordered_rows_identical(self):
+        r = self.diff(new_text="id,name,price,qty\n3,cherry,3.00,5\n1,apple,1.25,10\n2,banana,0.50,20\n")
+        self.assertFalse(d.is_different(r))
+
+    def test_reordered_columns_identical(self):
+        r = self.diff(new_text="qty,price,id,name\n10,1.25,1,apple\n20,0.50,2,banana\n5,3.00,3,cherry\n")
+        self.assertFalse(d.is_different(r))
+
+    def test_bom_and_encoding(self):
+        old = d.read_table("o.csv", b"\xef\xbb\xbf" + OLD.encode())
+        new = d.read_table("n.csv", "id,name,price,qty\n1,applé,1.25,10\n2,banana,0.50,20\n3,cherry,3.00,5\n".encode("utf-8"))
+        r = d.diff_tables(old, new, ["id"])
+        self.assertEqual(len(r["changed"]), 1)   # only the accented name changed; the BOM is not a column
+        self.assertEqual(old[0][0], "id")
+
+    def test_decimal_comma_auto(self):
+        # decimal-comma file vs dot file: same numbers, no differences
+        old = table('id,rate\n1,"0,001"\n2,"1,25"\n', "old.csv")   # comma values quoted so the CSV delimiter survives
+        new = table("id,rate\n1,0.001\n2,1.25\n", "new.csv")
+        r = d.diff_tables(old, new, ["id"])
+        self.assertFalse(d.is_different(r))
+        self.assertIn("rate", r["dc_cols"])   # and the report warns about the comma reading
+
+    def test_decimal_thousands_not_confused(self):
+        # 1,234 in a thousands-shaped column is one thousand two hundred thirty-four, not 1.234
+        old = table("id,total\n1,\"1,234\"\n2,\"2,345\"\n", "old.csv")
+        new = table("id,total\n1,1234\n2,2345\n", "new.csv")
+        r = d.diff_tables(old, new, ["id"])
+        self.assertFalse(d.is_different(r))
+        self.assertNotIn("total", r["dc_cols"])
+
+    def test_decimal_forced(self):
+        old = table('id,rate\n1,"0,001"\n', "old.csv")
+        new = table("id,rate\n1,0.001\n", "new.csv")
+        r = d.diff_tables(old, new, ["id"], decimal="comma")
+        self.assertFalse(d.is_different(r))
+        r = d.diff_tables(old, new, ["id"], decimal="dot")   # forced dot: num() still reads a lone comma as decimal, so equal
+        self.assertFalse(d.is_different(r))
+        # ...but forced comma flips a thousands-shaped value: "1,234" becomes 1.234
+        old2 = table('id,total\n1,"1,234"\n', "old.csv"); new2 = table("id,total\n1,1234\n", "new.csv")
+        self.assertFalse(d.is_different(d.diff_tables(old2, new2, ["id"], decimal="dot")))    # 1,234 = 1234
+        self.assertTrue(d.is_different(d.diff_tables(old2, new2, ["id"], decimal="comma")))   # 1,234 = 1.234 != 1234
+
+    def test_tolerance(self):
+        new_text = "id,name,price,qty\n1,apple,1.254,10\n2,banana,0.50,20\n3,cherry,3.00,5\n"
+        r = self.diff(new_text=new_text, tolerance=0.01)
+        self.assertFalse(d.is_different(r))
+        r = self.diff(new_text=new_text, tolerance=0.001)
+        self.assertEqual(len(r["changed"]), 1)
+        with self.assertRaisesRegex(ValueError, "negative"):
+            self.diff(new_text=new_text, tolerance=-1)
+
+    def test_ignore_columns(self):
+        r = self.diff(new_text="id,name,price,qty\n1,apple,1.25,99\n2,banana,0.50,20\n3,cherry,3.00,5\n", ignore=["qty"])
+        self.assertFalse(d.is_different(r))
+        with self.assertRaisesRegex(ValueError, "cannot be ignored"):
+            self.diff(ignore=["id"])
+
+    def test_missing_key_loud(self):
+        with self.assertRaisesRegex(ValueError, "key column 'sku' not found"):
+            self.diff(keys=["sku"])
+
+    def test_multi_column_key(self):
+        old = table("region,sku,price\nN,1,5.00\nS,1,6.00\n", "old.csv")
+        new = table("region,sku,price\nN,1,5.00\nS,1,7.50\n", "new.csv")
+        r = d.diff_tables(old, new, ["region", "sku"])
+        self.assertEqual(len(r["changed"]), 1)
+        self.assertEqual(d.key_text(r["changed"][0]["key"]), "S | 1")
+
+    def test_xlsx_inline_strings(self):
+        cols, rows, _n = d.read_table("old.xlsx", xlsx_inline_bytes([["id", "name", "price"], ["1", "apple", "1.25"], ["2", "banana", "0.5"]]))
+        self.assertEqual((cols, rows[0][:2]), (["id", "name", "price"], ["1", "apple"]))   # inlineStr cells read like shared-string cells
+
+    def test_xlsx_input(self):
+        old = d.read_table("old.xlsx", xlsx_bytes([["id", "name", "price"], ["1", "apple", "1.25"], ["2", "banana", "0.5"]]))
+        new = d.read_table("new.xlsx", xlsx_bytes([["id", "name", "price"], ["1", "apple", "1.25"], ["2", "banana", "0.75"]]))
+        r = d.diff_tables(old, new, ["id"])
+        self.assertEqual(len(r["changed"]), 1)
+        self.assertAlmostEqual(r["changed"][0]["cells"][0]["delta"], 0.25)
+
+    def test_xlsx_vs_csv_mixed(self):
+        old = table(OLD, "old.csv")
+        new = d.read_table("new.xlsx", xlsx_bytes([["id", "name", "price", "qty"], ["1", "apple", "1.25", "10"], ["2", "banana", "0.50", "20"], ["3", "cherry", "3.00", "5"], ["4", "date", "2.10", "3"]]))
+        r = d.diff_tables(old, new, ["id"])
+        self.assertEqual(len(r["added"]), 1)
+
+    def test_100k_rows_timing(self):
+        hdr = "id,region,sku,price,qty\n"
+        old_lines = [f"{i},R{i % 50},SKU{i % 900},{i % 1000}.{(i * 7) % 100},{i % 500}" for i in range(100000)]
+        new_lines = list(old_lines)
+        new_lines[50000] = new_lines[50000].replace(",SKU", ",SKX")   # one changed row in the middle
+        new_lines.append("100000,R1,SKU1,1.00,1")                      # one added row
+        t0 = time.time()
+        r = d.diff_tables(table(hdr + "\n".join(old_lines), "old.csv"), table(hdr + "\n".join(new_lines), "new.csv"), ["id"])
+        el = time.time() - t0
+        self.assertEqual(len(r["changed"]), 1)
+        self.assertEqual(len(r["added"]), 1)
+        self.assertLess(el, 30, f"100k-row diff took {el:.1f}s")
+        print(f"\n100k-row diff: {el:.2f}s")
+
+    def test_html_escaping(self):
+        evil = "id,name\n1,<script>alert(1)</script>\n"
+        r = self.diff(old_text=evil, new_text="id,name\n1,x</td></tr></table>\n")
+        out = d.render_html(r, "old.csv", "new.csv")
+        self.assertNotIn("<script>alert(1)</script>", out)
+        self.assertIn("&lt;script&gt;", out)
+        self.assertIn("x&lt;/td&gt;", out)
+
+    def test_html_report_sections(self):
+        new_text = "id,name,price,qty,tax\n1,apple,1.30,10,0.1\n3,cherry,3.00,5,0.2\n4,date,2.10,3,0.2\n"
+        r = self.diff(new_text=new_text)
+        out = d.render_html(r, "old.csv", "new.csv")
+        for s in ("Diff report", "added rows", "removed rows", "changed rows", "schema changes",
+                  "Schema changes", "Changed rows", "Added rows", "Removed rows", "banana", "+0.05", "tax"):
+            self.assertIn(s, out)
+
+    def test_report_cap_states_itself(self):
+        hdr = "id,v\n"
+        old_text = hdr + "\n".join(f"{i},a{i}" for i in range(5))
+        new_text = hdr + "\n".join(f"{i},b{i}" for i in range(5))
+        d.MAX_REPORT_ROWS = 3
+        try:
+            out = d.render_html(self.diff(old_text=old_text, new_text=new_text), "o", "n")
+        finally:
+            d.MAX_REPORT_ROWS = 1000
+        self.assertIn("Showing the first 3 of 5 changed rows", out)
+
+    def test_tolerance_nonfinite_rejected(self):   # cyber L1
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as td:
+            po, pn = os.path.join(td, "o.csv"), os.path.join(td, "n.csv")
+            open(po, "w").write(OLD); open(pn, "w").write(OLD)
+            for bad in ("nan", "inf", "-inf", "-1"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(d.main([po, pn, "--key", "id", "--tolerance=" + bad, "-o", os.path.join(td, "r.html")]), 2, bad)   # = form: "-1" is not mistaken for a flag
+
+    def test_ragged_csv_cell_cap(self):   # cyber L2: narrow header, wide data rows
+        row = ",".join(["x"] * 600) + "\n"
+        g = d.rows_from_csv(("a,b\n" + row * 4000).encode())
+        self.assertLessEqual(len(g), 2_000_000 // 600 + 2)   # 600 wide rows -> ~3,333 fit the cell cap
+        self.assertIn("Only the first", g.note)
+
+    def test_large_field_loads_and_clips(self):   # cyber L3: a 2 MB field is not a hard error
+        g = d.rows_from_csv(("a,b\n" + "x" * 2_000_000 + ",1\n").encode())
+        self.assertEqual(len(g), 2)
+        self.assertEqual(len(g[1][0]), 5000)
+        self.assertIn("shortened", g.note)
+
+    def test_cli_exit_codes(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as td:
+            po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
+            open(po, "w").write(OLD)
+            open(pn, "w").write(OLD)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(d.main([po, pn, "--key", "id", "-o", pr]), 0)
+            self.assertIn("IDENTICAL", buf.getvalue())
+            open(pn, "w").write(OLD + "4,date,2.10,3\n")
+            with contextlib.redirect_stdout(buf := io.StringIO()):
+                self.assertEqual(d.main([po, pn, "--key", "id", "-o", pr]), 1)
+            self.assertIn("DIFFERENT", buf.getvalue())
+            self.assertTrue(os.path.getsize(pr) > 1000)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(d.main([po, pn, "--key", "nope", "-o", pr]), 2)   # unknown key: error, not a diff
+
+
+
+class CrEndingsAndKeyError(unittest.TestCase):
+    """Lone-\r and mixed endings load; the key-not-found error truncates a long column list."""
+    def test_cr_only_and_mixed_csv(self):
+        from diffsheet import rows_from_csv
+        for blob, n in ((b"a,b\r1,2\r3,4", 2), (b"a,b\r\n1,2\r3,4\n5,6", 3)):
+            g = rows_from_csv(blob)
+            self.assertEqual(len(g) - 1, n)
+    def test_key_error_truncates_columns(self):
+        import diffsheet as ds
+        cols = [f"c{i}" for i in range(500)]
+        t = (cols, [[str(i)] * 500 for i in range(3)], [])
+        try: ds.diff_tables(t, t, ["nope"])
+        except ValueError as e:
+            self.assertIn("and 480 more", str(e)); self.assertLess(len(str(e)), 2000)
+        else: self.fail("no error")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
