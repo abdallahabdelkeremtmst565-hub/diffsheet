@@ -1,0 +1,29 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install openpyxl (builds the spreadsheet fixtures only)
+        run: pip install openpyxl
+      - name: Run all tests (unit, differential oracle, invariants, py-vs-JS numparse parity)
+        run: python -m unittest test test_numparse test_numparse_diff test_hard test_js_parity   # node for the parity fuzz is preinstalled on the runner
+  browser:
+    runs-on: ubuntu-24.04   # google-chrome is preinstalled on the runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Browser end-to-end test (pure-JS page, real UI)
+        run: |
+          pip install websocket-client openpyxl
+          python tests/browser_test.py
