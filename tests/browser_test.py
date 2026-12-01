@@ -1,0 +1,105 @@
+# Browser test for the pure-JS page (drives Chrome over the debug port). Needs Chrome and `pip install websocket-client`.
+# Usage: python3 tests/browser_test.py   (prints PASS/FAIL, writes screenshots to docs/, exits 1 on any FAIL)
+import io, json, os, subprocess, sys, tempfile, time, urllib.request, base64, zipfile
+import websocket
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+port = 9345
+chrome = next((c for c in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser") if __import__("shutil").which(c)), None)
+if not chrome: sys.exit("no Chrome/Chromium binary found")
+chrome_log = tempfile.NamedTemporaryFile(mode="w+", prefix="ds-chrome-", suffix=".log", delete=False)
+profile = tempfile.mkdtemp(prefix="ds-chrome-profile-")
+proc = subprocess.Popen([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+    "--allow-file-access-from-files",   # the self-test page loads app.js from file://
+    f"--remote-debugging-port={port}", f"--user-data-dir={profile}", "--window-size=1280,1000", "about:blank"],
+    stdout=subprocess.DEVNULL, stderr=chrome_log)
+deadline = time.time() + 15
+while True:
+    try: tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json")); break
+    except Exception:
+        if proc.poll() is not None:
+            chrome_log.seek(0); sys.exit("Chrome died:\n" + chrome_log.read()[-2000:])
+        if time.time() > deadline: sys.exit("Chrome's debug port never opened within 15s.")
+        time.sleep(0.25)
+ws = websocket.create_connection([t for t in tabs if t["type"] == "page"][0]["webSocketDebuggerUrl"]); ws.settimeout(5)
+n = 0
+def send(m, p=None):
+    global n; n += 1; ws.send(json.dumps({"id": n, "method": m, "params": p or {}}))
+    while True:
+        try: r = json.loads(ws.recv())
+        except websocket.WebSocketTimeoutException: return {}   # page busy (sync XHR on main thread); caller retries
+        if r.get("id") == n: return r.get("result", {})
+def js(expr):
+    r = send("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True})
+    if "exceptionDetails" in r: raise RuntimeError(json.dumps(r["exceptionDetails"])[:600])
+    return r.get("result", {}).get("value")
+FAILED = []
+def check(name, cond):
+    print(("PASS " if cond else "FAIL ") + name)
+    if not cond: FAILED.append(name)
+try:
+    send("Runtime.enable"); send("Page.enable")
+    # The self-test's xlsx payloads are generated fresh here (no binary fixtures in the repo):
+    # old/new via openpyxl, old_stored as inline-XML (openpyxl cannot emit inlineStr cells).
+    def xlsx_openpyxl(rows):
+        import openpyxl
+        wb = openpyxl.Workbook(); ws = wb.active
+        for row in rows: ws.append(row)
+        buf = io.BytesIO(); wb.save(buf)
+        return buf.getvalue()
+    def xlsx_inline(rows):
+        esc = lambda v: str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        parts = ['<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>']
+        for i, row in enumerate(rows):
+            parts.append(f'<row r="{i + 1}">' + "".join(
+                f'<c r="{chr(65 + j)}{i + 1}" t="inlineStr"><is><t>{esc(v)}</t></is></c>' for j, v in enumerate(row)) + "</row>")
+        parts.append("</sheetData></worksheet>")
+        M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("xl/workbook.xml", f'<workbook xmlns="{M}" xmlns:r="{R}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x" Target="worksheets/sheet1.xml"/></Relationships>')
+            z.writestr("xl/worksheets/sheet1.xml", "".join(parts).encode())
+        return buf.getvalue()
+    OLD_ROWS = [["id", "name", "price", "qty"], ["1", "apple", "1.25", "10"], ["2", "banana", "0.50", "20"], ["3", "cherry", "3.00", "5"]]
+    NEW_ROWS = [["id", "name", "price", "qty"], ["1", "apple", "1.25", "10"], ["2", "banana", "0.75", "20"], ["4", "date", "2.10", "3"]]
+    payloads = {"old.xlsx": xlsx_openpyxl(OLD_ROWS), "new.xlsx": xlsx_openpyxl(NEW_ROWS), "old_stored.xlsx": xlsx_inline(OLD_ROWS)}
+    b64 = {k: base64.b64encode(v).decode() for k, v in payloads.items()}
+    send("Page.addScriptToEvaluateOnNewDocument", {"source": "window.__B64 = " + json.dumps(b64) + ";"})   # in place before any page script runs
+    send("Page.navigate", {"url": "file://" + os.path.join(HERE, "selftest.html")})
+    out = ""
+    for _ in range(30):
+        time.sleep(0.5)
+        try: out = js("document.getElementById('out') && document.getElementById('out').textContent || ''") or ""
+        except Exception: out = ""
+        if "RESULT:" in out: break
+    print(out)
+    check("js self-test all pass", "RESULT: ALL PASS" in out)
+
+    # screenshots of the demo diff (the same view a user gets)
+    os.makedirs(os.path.join(ROOT, "docs"), exist_ok=True)
+    send("Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 1000, "deviceScaleFactor": 1, "mobile": False})
+    send("Page.navigate", {"url": "file://" + os.path.join(ROOT, "index.html") + "?demo=1"})
+    time.sleep(2)
+    check("demo renders report", js("!!document.querySelector('#result h1')"))
+    txt = js("document.querySelector('#result').textContent") or ""
+    check("demo shows banana's price change with delta", "0.75" in txt and "+0.25" in txt)
+    check("demo shows removed row cherry", "cherry" in txt)
+    check("demo shows added row date", "date" in txt)
+    js("window.scrollTo(0,0)"); time.sleep(0.3)
+    h = js("document.body.scrollHeight") or 2000
+    shot = send("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True, "clip": {"x": 0, "y": 0, "width": 1280, "height": min(h, 4000), "scale": 1}})
+    open(os.path.join(ROOT, "docs", "01-light-report.png"), "wb").write(base64.b64decode(shot["data"]))
+    send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
+    time.sleep(1)
+    js("window.scrollTo(0,0)"); time.sleep(0.3)
+    h = js("document.body.scrollHeight") or 2000
+    shot = send("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True, "clip": {"x": 0, "y": 0, "width": 390, "height": min(h, 4000), "scale": 1}})
+    open(os.path.join(ROOT, "docs", "02-mobile-report.png"), "wb").write(base64.b64decode(shot["data"]))
+    print("screenshots: docs/01-light-report.png, docs/02-mobile-report.png")
+finally:
+    proc.terminate()
+print("problems:", "none" if not FAILED else FAILED)
+sys.exit(1 if FAILED else 0)
