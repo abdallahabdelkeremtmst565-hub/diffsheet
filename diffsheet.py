@@ -13,7 +13,7 @@ Exit code 1 when the files differ, 0 when they are identical, 2 on errors.
 import argparse, csv, datetime, html, io, math, os, re, sys, tempfile, zipfile, zlib
 from xml.etree import ElementTree as ET
 
-__version__ = "0.1.13"
+__version__ = "0.1.15"
 
 MAX_COLS, MAX_SHEETS = 1000, 50
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
@@ -72,6 +72,8 @@ def _no_dtd(*a): raise ValueError("XML with DTD/entities is not allowed")
 def _read_part(z, name, cap=PART_CAP):
     try: raw = z.open(name).read(cap + 1)
     except KeyError: raise ValueError(f"file is missing the part {name}")
+    except (EOFError, zipfile.BadZipFile) as e:   # a corrupt part escapes the reader as these: one clean contract (cyber v0.1.15)
+        raise ValueError("unreadable zip part: " + (str(e)[:100] or "the data ended mid-part"))
     if len(raw) > cap: raise ValueError("part too large")
     return raw
 
@@ -92,6 +94,8 @@ def stream_xml(z, name, start, end, chars):
     p.StartElementHandler = lambda n, a: start(loc(n), a); p.EndElementHandler = lambda n: end(loc(n)); p.CharacterDataHandler = chars
     try: f = z.open(name)
     except KeyError: raise ValueError(f"file is missing the part {name}")
+    except (EOFError, zipfile.BadZipFile) as e:
+        raise ValueError("unreadable zip part: " + (str(e)[:100] or "the data ended mid-part"))
     fed = 0; first = True
     try:
         while True:
@@ -106,6 +110,8 @@ def stream_xml(z, name, start, end, chars):
         p.Parse(b"", True)
     except _Stop: pass
     except expat.ExpatError as e: raise ValueError("bad XML: " + str(e)[:100])
+    except (EOFError, zipfile.BadZipFile) as e:   # the part can die mid-stream, not only at open (cyber v0.1.15)
+        raise ValueError("unreadable zip part: " + (str(e)[:100] or "the data ended mid-part"))
 
 def _col_index(ref):
     m = re.match(r"([A-Z]{1,3})\d*$", ref or "")
@@ -232,7 +238,23 @@ def tables_from_xlsx(data):
     return out
 
 # Number parsing is vendored from the shared numparse module (identical copy in DataLens, ReportKit, DiffSheet).
-from numparse import num, num_eu, column_decimal_comma, parse_column, _trim   # _trim = JS trim: str.strip() also strips \x1c-\x1f, trim() does not
+from numparse import num, num_eu, column_decimal_comma, parse_column, _trim, clean as npclean   # _trim = JS trim: str.strip() also strips \x1c-\x1f, trim() does not
+if hasattr(sys, "set_int_max_str_digits"):   # 3.10.7+/3.11+: the default 4300-digit int-str cap is below the 5000-char cell cap (cyber v0.1.15)
+    sys.set_int_max_str_digits(max(6400, sys.get_int_max_str_digits()))
+BIGINT_RE = re.compile(r"^[+-]?\d+$")
+def _big_int(raw, dc):
+    """An integer with more than 15 significant digits: a double cannot hold it exactly (9007199254740993 and ...994 both read as ...992),
+    so it is compared exactly as an int, never through float (Pally)."""
+    s = _trim(str(raw))
+    if not s: return None
+    s = npclean(s, dc)
+    if not BIGINT_RE.fullmatch(s): return None
+    if len(s.lstrip("+-").lstrip("0") or "0") <= 15: return None
+    try: return int(s)
+    except ValueError:   # an interpreter where the int-str cap still rejects this many digits: fall back to canonical
+        neg = s.startswith("-")   # text (sign + digits, no leading zeros) - exact equality without any int at all
+        digits = s.lstrip("+-").lstrip("0") or "0"
+        return ("-" + digits) if neg and digits != "0" else digits
 
 # ---------- table reading ----------
 def read_table(filename, data, sheet=None):
@@ -274,6 +296,7 @@ def read_table(filename, data, sheet=None):
 def fmt_num(x):
     """Compact number text without float noise: 3.0 -> '3', 0.30000000000000004 -> '0.3' when exact."""
     if x is None: return ""
+    if isinstance(x, int): return f"{x:,}"   # an exact big-int delta: every digit shown
     if x == int(x) and abs(x) < 1e15: return str(int(x))
     return f"{x:.10g}"
 
@@ -310,12 +333,16 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
     removed = [k for k in om if k not in nm]
     both = [k for k in nm if k in om]
 
-    parsed = {}; dc_notes = []
+    parsed = {}; dc_notes = []; exact = {}; prec_notes = []
     for c in common:
         ov, od = parse_column([r[oi[c]] for r in orows], decimal)
         nv, nd = parse_column([r[ni[c]] for r in nrows], decimal)
         parsed[c] = (ov, nv)
         if od or nd: dc_notes.append(c)
+        eov = [_big_int(v, od) for v in (r[oi[c]] for r in orows)]
+        env = [_big_int(v, nd) for v in (r[ni[c]] for r in nrows)]
+        if any(x is not None for x in eov) or any(x is not None for x in env):
+            exact[c] = (eov, env); prec_notes.append(c)   # at least one >15-digit integer: this column gets exact comparison
 
     changed = []
     for k in both:
@@ -323,7 +350,23 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
         for c in common:
             a_raw = orow[oi[c]]; b_raw = nrow[ni[c]]
             a = parsed[c][0][om[k]]; b = parsed[c][1][nm[k]]
-            if a is not None and b is not None:
+            ea = eb = None
+            if c in exact: ea, eb = exact[c][0][om[k]], exact[c][1][nm[k]]
+            if ea is not None or eb is not None:   # a >15-digit integer: exact comparison, the float would lie (Pally)
+                if ea is not None and eb is not None:
+                    if type(ea) is int and type(eb) is int:
+                        if abs(ea - eb) <= int(tolerance): continue   # integers: a fractional tolerance changes nothing at this scale
+                        cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": eb - ea})
+                    else:   # at least one side is canonical text (past the int-str cap): exact equality, no delta digits
+                        ca = ea if type(ea) is str else str(ea)
+                        cb = eb if type(eb) is str else str(eb)
+                        if ca == cb: continue
+                        cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": None})
+                else:
+                    if a_raw == b_raw: continue
+                    if _trim(a_raw) == "" and _trim(b_raw) == "": continue   # None and "" are both empty
+                    cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": None})
+            elif a is not None and b is not None:
                 if abs(a - b) <= tolerance: continue
                 cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": b - a})
             else:
@@ -344,7 +387,7 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
         "added": [(k, nrows[nm[k]]) for k in added], "removed": [(k, orows[om[k]]) for k in removed],
         "changed": changed, "added_cols": added_cols, "removed_cols": removed_cols,
         "old_cols": oc, "new_cols": nc,
-        "dc_cols": dc_notes, "notes": onotes + nnotes,
+        "dc_cols": dc_notes, "notes": onotes + nnotes, "precision_cols": prec_notes,
     }
 
 def is_different(d):
@@ -400,6 +443,8 @@ def render_html(d, old_name, new_name):
     for n in d["notes"]: parts.append(f'<p class="warn">{e(n)}</p>')
     if d["dc_cols"]:
         parts.append(f'<p class="warn">These columns were read with a comma as the decimal mark (for example 1,25 = 1.25): {e(", ".join(d["dc_cols"]))}. If that is wrong, rerun with --decimal dot or --decimal comma.</p>')
+    if d["precision_cols"]:
+        parts.append(f'<p class="warn">Integers with more than 15 digits were compared exactly (a float would lose digits) in: {e(", ".join(d["precision_cols"]))}.</p>')
     n_cells = sum(len(c["cells"]) for c in d["changed"])
     n_schema = len(d["added_cols"]) + len(d["removed_cols"])
     if not is_different(d):
@@ -488,6 +533,7 @@ def main(argv=None):
     if d["added_cols"]: print("columns added: " + ", ".join(d["added_cols"]))
     if d["removed_cols"]: print("columns removed: " + ", ".join(d["removed_cols"]))
     print("report: " + a.output)
+    if d["precision_cols"]: print("note: integers with more than 15 digits were compared exactly (a float would lose digits) in: " + ", ".join(d["precision_cols"]))
     if is_different(d): print("DIFFERENT"); return 1
     trunc = [n for n in d["notes"] if "TRUNCATED:" in n]   # any cap-driven truncation can hide a difference, so IDENTICAL would be a lie
     if trunc:
