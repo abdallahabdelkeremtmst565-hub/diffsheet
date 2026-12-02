@@ -193,6 +193,13 @@ class TestJsBigIntParity(unittest.TestCase):
         {"oldG": [["id", "acct"], ["1", "9" * 4999 + "3"]], "newG": [["id", "acct"], ["1", "9" * 4999 + "4"]]},
         {"oldG": [["id", "acct"], ["1", "9" * 5000]], "newG": [["id", "acct"], ["1", "9" * 5000]]},
         {"oldG": [["id", "acct"], ["1", "0" * 100 + "9" * 4900]], "newG": [["id", "acct"], ["1", "9" * 4900]]},   # leading zeros canonicalize away
+        # v0.1.16: decimals past 15 significant digits - a float reads 1.0000000000000001 and 1.0000000000000000 as the same 1.0
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001"]], "newG": [["id", "v"], ["1", "1.0000000000000000"]]},
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001"]], "newG": [["id", "v"], ["1", "1.0000000000000001"]]},
+        {"oldG": [["id", "v"], ["1", "3.141592653589793238462643"]], "newG": [["id", "v"], ["1", "3.141592653589793238462644"]]},
+        {"oldG": [["id", "v"], ["1", "1.00000000000000001e5"]], "newG": [["id", "v"], ["1", "100000.000000000001"]]},   # same value, other notation
+        {"oldG": [["id", "v"], ["1", "123456789012345678.5"]], "newG": [["id", "v"], ["1", "123456789012345678"]]},   # decimal vs integer at the same scale
+        {"oldG": [["id", "v"], ["1", "0.30000000000000004"]], "newG": [["id", "v"], ["1", "0.30000000000000004"]]},
     ]
 
     def test_big_int_parity(self):
@@ -237,6 +244,26 @@ def _xlsx_bytes(rows):
     return buf.getvalue()
 
 
+def _crafted_ss_xlsx():
+    """A workbook with shared-string references no writer would emit: -1, 1.5 and out-of-range 999, plus valid 0 and 1.
+    Built as plain zip parts in the test - no binary fixtures in the repo."""
+    import io as _io, zipfile as _zf
+    M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    parts = {
+        "xl/workbook.xml": '<?xml version="1.0"?><workbook xmlns="%s" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>' % M,
+        "xl/_rels/workbook.xml.rels": '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="worksheets/sheet1.xml"/></Relationships>',
+        "xl/sharedStrings.xml": '<?xml version="1.0"?><sst xmlns="%s"><si><t>alpha</t></si><si><t>beta</t></si></sst>' % M,
+        "xl/worksheets/sheet1.xml": ('<?xml version="1.0"?><worksheet xmlns="%s"><sheetData>' % M)
+            + '<row r="1"><c r="A1" t="s"><v>-1</v></c><c r="B1" t="s"><v>1.5</v></c><c r="C1" t="s"><v>999</v></c><c r="D1" t="s"><v>1</v></c></row>'
+            + '<row r="2"><c r="A2" t="s"><v>0</v></c></row>'
+            + '</sheetData></worksheet>',
+    }
+    buf = _io.BytesIO()
+    with _zf.ZipFile(buf, "w", _zf.ZIP_DEFLATED) as z:
+        for name, text in parts.items(): z.writestr(name, text)
+    return buf.getvalue()
+
+
 def _py_xlsx_verdict(xo, xn, caps):
     import diffsheet as d
     saved = {k: getattr(d, k) for k in ("MAX_ROW_LOAD",)}
@@ -253,8 +280,14 @@ def _chrome():
     return next((c for c in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser") if _sh.which(c)), None)
 
 
+def _browser_deps_ready():
+    ok = bool(_chrome()) and _importable("websocket") and _importable("openpyxl")
+    if not ok and os.environ.get("DS_REQUIRE_BROWSER_TESTS") == "1":   # CI must never SILENTLY skip these (Pally v0.1.16)
+        raise RuntimeError("DS_REQUIRE_BROWSER_TESTS=1 but the Chrome-gated parity tests cannot run: Chrome, websocket-client or openpyxl is missing")
+    return ok
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
-@unittest.skipUnless(_chrome() and _importable("websocket") and _importable("openpyxl"), "needs Chrome + websocket-client + openpyxl (CI browser job)")
+@unittest.skipUnless(_browser_deps_ready(), "needs Chrome + websocket-client + openpyxl (CI browser job)")
 class TestJsXlsxVerdictParity(unittest.TestCase):
     """Pally v0.1.14: with the caps shrunk, the final verdict on XLSX inputs must match between the CLI and the
     browser page: a difference past the loaded part is UNCLEAR on both, inside it DIFFERENT on both, otherwise
@@ -345,6 +378,25 @@ class TestJsXlsxVerdictParity(unittest.TestCase):
         rows = [["id", "v"]] + [[str(i), str(i)] for i in range(1, 11)]
         pv, jv, _, _ = self._run(rows, rows, {"MAX_ROWS": 50})
         self.assertEqual((pv, jv), ("identical", "identical"))
+
+    def test_invalid_shared_string_indexes_match(self):
+        # v0.1.16: a negative index used to wrap Python's list and FABRICATE the last string; a non-integer index
+        # (1.5) was accepted by JS parseInt but rejected by the CLI. Both engines now read every invalid reference as empty.
+        import base64, json as J, diffsheet as d
+        x = _crafted_ss_xlsx()
+        py_cols, py_rows, _ = d.read_table("f.xlsx", x)
+        expr = """
+(function () {
+  const raw = Uint8Array.from(atob(%s), c => c.charCodeAt(0));
+  const t = tableFromXlsx(raw, null);
+  const rt = readTable("f.xlsx", t.grid, t.note);
+  return { cols: rt.cols, body: rt.body };
+})()""" % J.dumps(base64.b64encode(x).decode())
+        js = self._eval(expr)
+        self.assertEqual(list(py_cols), js["cols"])
+        self.assertEqual([list(r) for r in py_rows], js["body"])
+        self.assertEqual(js["body"][0], ["alpha", "", "", ""])   # row 2: the one valid reference resolves
+        self.assertEqual(js["cols"][:3], ["col_1", "col_2", "col_3"])   # row 1: -1, 1.5 and 999 all read as empty, "beta" at D1
 
 
 if __name__ == "__main__":
