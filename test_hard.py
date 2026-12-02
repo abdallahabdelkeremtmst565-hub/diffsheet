@@ -11,6 +11,7 @@ Invariants under test:
 import random, time, unittest
 
 from diffsheet import diff_tables, is_different
+import diffsheet as d
 
 SEED = 20261202
 COLS = ["id", "name", "price", "qty"]
@@ -29,6 +30,18 @@ def changed_map(d):
 
 
 class TestInvariants(unittest.TestCase):
+    def test_fuzz_nul_csv_and_bad_part_read(self):
+        with self.assertRaises(ValueError): d.read_table("o.csv", b"\x00")   # NUL hit the dialect peek, not the guarded main loop
+        import io as _io, zipfile as _zf
+        b = _io.BytesIO()
+        with _zf.ZipFile(b, "w") as z: z.writestr("xl/sharedStrings.xml", "<sst/>")
+        raw = bytearray(b.getvalue()); i = raw.find(b"xl/sharedStrings.xml")
+        raw[i:i+4] = b"xl/x"   # local header name differs from the central directory
+        with self.assertRaises(ValueError): d.read_table("o.xlsx", bytes(raw))   # BadZipFile from the part READ, normalized
+        b = _io.BytesIO()
+        with _zf.ZipFile(b, "w", _zf.ZIP_BZIP2) as z: z.writestr("xl/sharedStrings.xml", "<sst/>" * 20)
+        raw = bytearray(b.getvalue()); raw[70] ^= 0xFF   # smash the compressed payload: the decompressor fails mid-part
+        with self.assertRaises(ValueError): d.read_table("o.xlsx", bytes(raw))   # OSError from the decompressor, normalized
     def setUp(self):
         rng = random.Random(SEED)
         self.rows = [[str(i), f"item{i}", f"{i}.50", str(i % 7)] for i in range(500)]
