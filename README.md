@@ -20,7 +20,7 @@ python3 diffsheet.py a.csv b.csv --key id --decimal comma      # force 1,25 = 1.
 - `--ignore col1,col2`: skip these columns completely.
 - `--decimal auto|comma|dot`: how to read `1,234` vs `1,25`. Auto decides per column (a full thousands pattern is thousands; anything else is a decimal comma), and the report names every column read as decimal-comma so you can check.
 - `--sheet name`: pick the sheet for XLSX inputs (default: first sheet).
-- Exit code: **1** when the files differ, **0** when identical, **2** on errors (missing key, duplicate keys, unreadable file).
+- Exit code: **1** when the files differ, **0** when identical, **2** on errors (missing key, duplicate keys, unreadable file, report path equal to an input file). Input size is checked before reading; the report is written atomically (never a half-written file, never over an input).
 
 The text summary goes to stdout; the HTML report has the details: summary counts, schema changes, changed rows with old/new values and signed deltas, then full added and removed rows.
 
@@ -35,7 +35,7 @@ The text summary goes to stdout; the HTML report has the details: summary counts
 
 - Inputs are capped at 50 MB per file, 200,000 rows, 2,000,000 cells, 1,000 columns, 5,000 characters per cell. Anything cut is named in the report, never silent.
 - Each report section shows at most 1,000 rows and says so; the summary counts always cover everything.
-- Duplicate headers are renamed (`price`, `price_2`) with a note.
+- Duplicate headers are renamed (`price`, `price_2`, and a header already named `price_2` becomes `price_2_2` - suffixes never collide) with a note. Composite keys compare the key cells as a unit, so any cell text (even control characters) can never fake a key collision.
 - A 100,000-row diff takes about 2 seconds (Python 3.10, ordinary container).
 
 ## Screenshots
@@ -46,7 +46,7 @@ The text summary goes to stdout; the HTML report has the details: summary counts
 ## Tests
 
 ```
-python3 test.py                  # 24 unit tests (change types, duplicates, reordering, BOM, locales, timing, escaping, exit codes)
+python3 test.py                  # 30 unit tests (change types, duplicates, reordering, BOM, locales, timing, escaping, exit codes)
 python3 tests/browser_test.py    # drives the JS page in headless Chrome: JS self-test, demo render, screenshots
 ```
 
