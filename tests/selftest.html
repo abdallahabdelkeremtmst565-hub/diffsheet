@@ -127,7 +127,7 @@ try {
     t("big-int last-digit difference seen (v0.1.14)", dd.changed.length === 1 && dd.changed[0].cells[0].delta === "1");
     t("big-int precision column disclosed (v0.1.14)", dd.precisionCols.join(",") === "acct");
     const body = buildReportBody(dd, "o.csv", "n.csv", true);
-    t("big-int warning + exact delta in report (v0.1.14)", body.includes("+1") && body.includes("Integers with more than 15 digits"));
+    t("big-int warning + exact delta in report (v0.1.14)", body.includes("+1") && body.includes("Numbers with more than 15 significant digits"));
     const same = diffTables(bo, readTable("s.csv", parseCSV("id,acct\n1,9007199254740993\n").grid, ""), ["id"], 0, [], "auto");
     t("identical big ints: no change (v0.1.14)", same.changed.length === 0); }
   { const bo = readTable("o.csv", parseCSV("id,constructor\n1,9007199254740993\n").grid, "");   // a header named 'constructor' must never hit the Object prototype
@@ -153,6 +153,13 @@ try {
     t("5000-digit integer difference seen (v0.1.15)", dd.changed.length === 1 && dd.changed[0].cells[0].delta === "1");
     const same = diffTables(bo, readTable("s.csv", parseCSV("id,a\n1," + big + "3\n").grid, ""), ["id"], 0, [], "auto");
     t("5000-digit identical integers: no change (v0.1.15)", same.changed.length === 0); }
+  { const bo = readTable("o.csv", parseCSV("id,v\n1,1.0000000000000001\n").grid, "");   // v0.1.16: a float reads both as 1.0
+    const bn = readTable("n.csv", parseCSV("id,v\n1,1.0000000000000000\n").grid, "");
+    const dd = diffTables(bo, bn, ["id"], 0, [], "auto");
+    t("17-significant-digit decimals differ at zero tolerance (v0.1.16)", dd.changed.length === 1 && dd.changed[0].cells[0].delta === null && dd.precisionCols.join(",") === "v");
+    const e1 = readTable("a.csv", parseCSV("id,v\n1,1.00000000000000001e5\n").grid, "");
+    const e2 = readTable("b.csv", parseCSV("id,v\n1,100000.000000000001\n").grid, "");
+    t("notation-equivalent high-precision decimals compare equal (v0.1.16)", diffTables(e1, e2, ["id"], 0, [], "auto").changed.length === 0); }
 } catch (e) {
   lines.push("FAIL exception: " + (e && e.message));
 }
