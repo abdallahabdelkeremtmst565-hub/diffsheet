@@ -59,11 +59,13 @@ HARNESS2 = r"""
   const oldT = readTable("o.csv", req.oldG, ""), newT = readTable("n.csv", req.newG, "");
   const r = diffTables(oldT, newT, req.keys, 0, [], "auto");
   const rag = readTable("g.csv", req.ragged, "");
+  const oneS = diffTables(rag, readTable("g2.csv", req.twocol, ""), ["a"], 0, [], "auto");
   fs.writeFileSync(process.argv[3], JSON.stringify({
     cols: t1.cols,
     changed: r.changed.map(c => [keyText(c.key), c.cells.map(x => [x.col, x.old, x.new])]),
     oldRows: r.oldRows, newRows: r.newRows,
-    ragCols: rag.cols, ragBody: rag.body, ragNotes: rag.notes
+    ragCols: rag.cols, ragBody: rag.body, ragNotes: rag.notes,
+    oneSided: oneS.changed.map(c => [keyText(c.key), c.cells.map(x => [x.col, x.old, x.new])])
   }));
 })();
 """
@@ -81,6 +83,7 @@ class TestJsDedupAndKeys(unittest.TestCase):
             "newG": [["k1", "k2", "v"], ["x" + us + "y", "z", "1"], ["x", "y" + us + "z", "3"]],
             "keys": ["k1", "k2"],
             "ragged": [["a", "b"], ["1", "2"], ["3", "4", "99"]],
+            "twocol": [["a", "b"], ["1", "2"], ["3", "4"]],
         }
         import diffsheet as d, json as J
         with tempfile.TemporaryDirectory() as td:
@@ -102,6 +105,8 @@ class TestJsDedupAndKeys(unittest.TestCase):
         self.assertEqual(js["ragCols"], pyr[0])   # ragged widening identical in the browser copy
         self.assertEqual(js["ragBody"], pyr[1])
         self.assertTrue(any("widened" in n for n in js["ragNotes"]), js["ragNotes"])
+        pyo = d.diff_tables(pyr, d.read_table("g2.csv", b"a,b\n1,2\n3,4\n"), ["a"])   # one-sided col_3 cells identical in the browser copy
+        self.assertEqual(js["oneSided"], [[d.key_text(c["key"]), [[x["col"], x["old"], x["new"]] for x in c["cells"]]] for c in pyo["changed"]])
 
 
 if __name__ == "__main__":
