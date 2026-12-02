@@ -13,7 +13,7 @@ Exit code 1 when the files differ, 0 when they are identical, 2 on errors.
 import argparse, csv, datetime, html, io, math, os, re, sys, tempfile, zipfile, zlib
 from xml.etree import ElementTree as ET
 
-__version__ = "0.1.10"
+__version__ = "0.1.12"
 
 MAX_COLS, MAX_SHEETS = 1000, 50
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
@@ -46,16 +46,16 @@ def rows_from_csv(data):
             seen += 1
             if len(r) > MAX_COLS: wide = True; r = r[:MAX_COLS]
             width = max(width or 1, min(len(r), MAX_COLS))   # running max width: a narrow header cannot bypass the cell cap
-            if len(out) <= min(MAX_ROW_LOAD, MAX_CELLS // width):
+            if len(out) <= MAX_ROW_LOAD and (len(out) + 1) * width <= MAX_CELLS:   # same kept-row rule as app.js: a row is kept only when the whole table still fits
                 if max(map(len, r), default=0) > MAX_CELL_CHARS:
                     clipped = True; r = [c[:MAX_CELL_CHARS] for c in r]
                 out.append(r)
     except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])
     finally: csv.field_size_limit(old)
     nn = []
-    if wide: nn.append(f"Only the first {MAX_COLS} columns were loaded.")
-    if len(out) < seen: nn.append(f"Only the first {len(out) - 1:,} of {seen - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells).")
-    if clipped: nn.append(f"Cells longer than {MAX_CELL_CHARS:,} characters were shortened.")
+    if wide: nn.append(f"TRUNCATED: Only the first {MAX_COLS:,} columns were loaded.")
+    if len(out) < seen: nn.append(f"TRUNCATED: Only the first {len(out) - 1:,} of {seen - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells).")
+    if clipped: nn.append(f"TRUNCATED: Cells longer than {MAX_CELL_CHARS:,} characters were shortened.")
     out.note = " ".join(nn)
     return out
 
@@ -209,7 +209,7 @@ def _sheet_grid(z, path, ss, date_styles=frozenset()):
             elif st["seen"] > MAX_ROW_LOAD + 50: raise _Stop()
             st["cells"] = None
     stream_xml(z, path, start, end, chars)
-    if st["seen"] > len(grid): grid.note = f"Only the first {len(grid) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
+    if st["seen"] > len(grid): grid.note = f"TRUNCATED: Only the first {len(grid) - 1:,} data rows were loaded (limits: {MAX_ROW_LOAD:,} rows, {MAX_CELLS:,} cells)."
     if st["clipped"]: grid.clipped = True
     return grid
 
@@ -226,9 +226,9 @@ def tables_from_xlsx(data):
         target = (rel.get(sh.get(rid)) or "").lstrip("/")
         if not target: continue
         out[sh.get("name") or f"sheet{n_sheet + 1}"] = _sheet_grid(z, target if target.startswith("xl/") else "xl/" + target, ss, ds)
-    if skipped and out: g = next(iter(out.values())); g.note = (g.note + f" {skipped} more sheet(s) were not read (limit {MAX_SHEETS}).").strip()
+    if skipped and out: g = next(iter(out.values())); g.note = (g.note + f" TRUNCATED: {skipped} more sheet(s) were not read (limit {MAX_SHEETS}).").strip()
     if getattr(ss, "clipped", False) or any(getattr(g, "clipped", False) for g in out.values()):
-        for g in out.values(): g.note = (g.note + f" Cells longer than {MAX_CELL_CHARS:,} characters were shortened.").strip()
+        for g in out.values(): g.note = (g.note + f" TRUNCATED: Cells longer than {MAX_CELL_CHARS:,} characters were shortened.").strip()
     return out
 
 # Number parsing is vendored from the shared numparse module (identical copy in DataLens, ReportKit, DiffSheet).
@@ -403,8 +403,8 @@ def render_html(d, old_name, new_name):
     n_cells = sum(len(c["cells"]) for c in d["changed"])
     n_schema = len(d["added_cols"]) + len(d["removed_cols"])
     if not is_different(d):
-        if any("shortened" in n for n in d["notes"]):
-            parts.append('<p class="warn"><b>Unclear:</b> no difference in the first 5,000 characters of any cell, but longer cells were shortened - a difference past that point would not be seen. The files may differ.</p>')
+        if any("TRUNCATED:" in n for n in d["notes"]):   # same rule as the CLI verdict: any cap-driven truncation means Unclear, never "No differences"
+            parts.append('<p class="warn"><b>Unclear:</b> no difference in the loaded data, but the notes above list data that was not loaded - a difference past the loaded part would not be seen. The files may differ.</p>')
         else:
             parts.append('<p class="ok">No differences. The two files match on every shared row, column and key.</p>')
     parts.append('<div class=cards>'
@@ -489,8 +489,9 @@ def main(argv=None):
     if d["removed_cols"]: print("columns removed: " + ", ".join(d["removed_cols"]))
     print("report: " + a.output)
     if is_different(d): print("DIFFERENT"); return 1
-    if any("shortened" in n for n in d["notes"]):   # cells were clipped to 5,000 chars: a difference past the clip would be invisible, so IDENTICAL would be a lie
-        print("UNCLEAR: no difference in the first 5,000 characters of any cell, but longer cells were shortened - a difference past that point would not be seen. The files may differ.")
+    trunc = [n for n in d["notes"] if "TRUNCATED:" in n]   # any cap-driven truncation can hide a difference, so IDENTICAL would be a lie
+    if trunc:
+        print("UNCLEAR: no difference in the loaded data, but " + " ".join(trunc) + " A difference past the loaded part would not be seen. The files may differ.")
         return 2
     print("IDENTICAL"); return 0
 
