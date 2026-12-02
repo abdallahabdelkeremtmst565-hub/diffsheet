@@ -13,7 +13,7 @@ Exit code 1 when the files differ, 0 when they are identical, 2 on errors.
 import argparse, csv, datetime, html, io, math, os, re, sys, tempfile, zipfile, zlib
 from xml.etree import ElementTree as ET
 
-__version__ = "0.1.9"
+__version__ = "0.1.10"
 
 MAX_COLS, MAX_SHEETS = 1000, 50
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
@@ -30,10 +30,12 @@ def rows_from_csv(data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
     text = data.decode("utf-8-sig", "replace")
     text = text.replace("\r\n", "\n").replace("\r", "\n")   # lone-\r and mixed endings: csv.reader only handles \n
+    if "\x00" in text: raise ValueError("could not read CSV: NUL bytes - this looks like a binary file, not CSV")   # 3.13's csv accepts NUL, 3.10 rejects it: one contract on every version
     try: dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error: dialect = csv.excel
     if dialect.delimiter == ",":
-        peek = [r for r in csv.reader(io.StringIO(text[:4096]), dialect) if any(_trim(c) for c in r)][:50]
+        try: peek = [r for r in csv.reader(io.StringIO(text[:4096]), dialect) if any(_trim(c) for c in r)][:50]
+        except csv.Error as e: raise ValueError("could not read CSV: " + str(e)[:100])   # NUL bytes and friends fail here, before the main loop
         if len(peek) > 1 and len(peek[0]) == 1 and all(len(r) == 2 and re.fullmatch(r"[+-]?[\d.]+", _trim(r[0])) and re.fullmatch(r"[+-]?\d+", _trim(r[1])) for r in peek[1:]):
             dialect = csv.excel(); dialect.delimiter = ";"   # the comma is a decimal mark (rate / 0,001 / 0,002), not a delimiter
     old = csv.field_size_limit(MAX_INPUT)   # a field can be as big as the file; the 5,000-char clip shortens it
@@ -59,8 +61,8 @@ def rows_from_csv(data):
 
 def safe_zip(data):
     if len(data) > MAX_INPUT: raise ValueError(f"file is larger than {MAX_INPUT // 1024 // 1024} MB")
-    z = zipfile.ZipFile(io.BytesIO(data))
-    infos = z.infolist()
+    try: z = zipfile.ZipFile(io.BytesIO(data)); infos = z.infolist()
+    except zipfile.BadZipFile as e: raise ValueError("bad zip file: " + str(e)[:100])   # same clean contract as every other reader error
     if len(infos) > 5000: raise ValueError("archive has too many parts")
     if sum(i.file_size for i in infos) > 200 * 1024 * 1024 or any(i.file_size > PART_CAP for i in infos): raise ValueError("archive part is too large (limit 50 MB per part)")
     if any(i.file_size > 1024 * 1024 and i.file_size > 100 * max(i.compress_size, 1) for i in infos): raise ValueError("archive looks like a zip bomb (over 100:1 compression)")
@@ -237,7 +239,7 @@ def read_table(filename, data, sheet=None):
     """Returns (columns, rows, notes list). Headers keep their original text; duplicates get a suffix and a note."""
     if filename.lower().endswith((".xlsx", ".xlsm")):
         try: tabs = tables_from_xlsx(data)
-        except (NotImplementedError, RuntimeError, zlib.error) as e:   # zipfile/zlib reject a hostile container with these, not BadZipFile
+        except (NotImplementedError, RuntimeError, OSError, zlib.error, zipfile.BadZipFile) as e:   # zipfile/zlib reject a hostile container with these; BadZipFile escapes part OPEN (name/CRC mismatch), OSError escapes the decompressor mid-part ("Invalid data stream")
             raise ValueError(f"{filename}: not a supported xlsx file: {str(e)[:120]}") from None
         if not tabs: raise ValueError(f"{filename}: no sheets found")
         name = sheet or next(iter(tabs))
@@ -328,6 +330,12 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
                 if a_raw == b_raw: continue
                 if _trim(a_raw) == "" and _trim(b_raw) == "": continue   # None and "" are both empty
                 cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": None})
+        for c in removed_cols:   # columns only one side has: the values are still data - show them in the row details
+            v = orow[oi[c]]
+            if _trim(v) != "": cells.append({"col": c, "old": v, "new": None, "delta": None})
+        for c in added_cols:
+            v = nrow[ni[c]]
+            if _trim(v) != "": cells.append({"col": c, "old": None, "new": v, "delta": None})
         if cells: changed.append({"key": k, "cells": cells})
 
     return {
@@ -395,7 +403,10 @@ def render_html(d, old_name, new_name):
     n_cells = sum(len(c["cells"]) for c in d["changed"])
     n_schema = len(d["added_cols"]) + len(d["removed_cols"])
     if not is_different(d):
-        parts.append('<p class="ok">No differences. The two files match on every shared row, column and key.</p>')
+        if any("shortened" in n for n in d["notes"]):
+            parts.append('<p class="warn"><b>Unclear:</b> no difference in the first 5,000 characters of any cell, but longer cells were shortened - a difference past that point would not be seen. The files may differ.</p>')
+        else:
+            parts.append('<p class="ok">No differences. The two files match on every shared row, column and key.</p>')
     parts.append('<div class=cards>'
         f'<div class=card><b>{len(d["added"]):,}</b><span>added rows</span></div>'
         f'<div class=card><b>{len(d["removed"]):,}</b><span>removed rows</span></div>'
@@ -415,7 +426,9 @@ def render_html(d, old_name, new_name):
                     s = fmt_num(abs(cell["delta"])); sign = "+" if cell["delta"] > 0 else "-"
                     cls = "pos" if cell["delta"] > 0 else "neg"
                     delta = f'<span class="delta {cls}">{sign}{e(s)}</span>'
-                rows.append([f'<span class=key>{e(key_text(ch["key"]))}</span>', e(cell["col"]), e(cell["old"]), e(cell["new"]), delta])
+                no_old = '<span class=mut>(no such column)</span>'   # one-sided column: say so, never blank
+                no_new = no_old
+                rows.append([f'<span class=key>{e(key_text(ch["key"]))}</span>', e(cell["col"]), e(cell["old"]) if cell["old"] is not None else no_old, e(cell["new"]) if cell["new"] is not None else no_new, delta])
         parts.append("<h2>Changed rows</h2>" + _table(["key", "column", "old value", "new value", "delta"], rows, lambda r, c: "c" if c in (2, 3) else None))
         parts.append(_cap_note(len(d["changed"][:MAX_REPORT_ROWS]), len(d["changed"]), "changed rows"))
     for label, cls, rows_src, cols in (("Added rows", "a", d["added"], d["new_cols"]), ("Removed rows", "d", d["removed"], d["old_cols"])):
@@ -476,6 +489,9 @@ def main(argv=None):
     if d["removed_cols"]: print("columns removed: " + ", ".join(d["removed_cols"]))
     print("report: " + a.output)
     if is_different(d): print("DIFFERENT"); return 1
+    if any("shortened" in n for n in d["notes"]):   # cells were clipped to 5,000 chars: a difference past the clip would be invisible, so IDENTICAL would be a lie
+        print("UNCLEAR: no difference in the first 5,000 characters of any cell, but longer cells were shortened - a difference past that point would not be seen. The files may differ.")
+        return 2
     print("IDENTICAL"); return 0
 
 if __name__ == "__main__":
