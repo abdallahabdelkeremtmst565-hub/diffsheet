@@ -8,8 +8,8 @@ jobs:
       matrix:
         python: ["3.10", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5 (v5.1.0), pinned to an immutable commit SHA
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1   # v6 (v6.3.0), pinned to an immutable commit SHA
         with:
           python-version: ${{ matrix.python }}
       - name: Install openpyxl (builds the spreadsheet fixtures only)
@@ -19,11 +19,17 @@ jobs:
   browser:
     runs-on: ubuntu-24.04   # google-chrome is preinstalled on the runner
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5 (v5.1.0), pinned to an immutable commit SHA
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1   # v6 (v6.3.0), pinned to an immutable commit SHA
         with:
           python-version: "3.12"
       - name: Browser end-to-end test (pure-JS page, real UI)
         run: |
           pip install websocket-client openpyxl
           python tests/browser_test.py
+      - name: XLSX py-vs-JS parity tests (Chrome-gated; a skip here FAILS the job)
+        env:
+          DS_REQUIRE_BROWSER_TESTS: "1"   # never let the Chrome-gated parity class skip silently in CI (v0.1.16)
+        run: |
+          pip install websocket-client openpyxl
+          python -m unittest test_js_parity -v   # -v names every skip; the summary prints the skip count
