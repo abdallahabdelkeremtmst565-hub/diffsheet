@@ -50,5 +50,52 @@ class TestJsParity(unittest.TestCase):
         self.assertEqual(bad, [], "py/JS divergence (fn, input, python, js)")
 
 
+
+HARNESS2 = r"""
+;(function () {
+  const fs = require("fs");
+  const req = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  const t1 = readTable("f.csv", req.headers, "");
+  const oldT = readTable("o.csv", req.oldG, ""), newT = readTable("n.csv", req.newG, "");
+  const r = diffTables(oldT, newT, req.keys, 0, [], "auto");
+  fs.writeFileSync(process.argv[3], JSON.stringify({
+    cols: t1.cols,
+    changed: r.changed.map(c => [keyText(c.key), c.cells.map(x => [x.col, x.old, x.new])]),
+    oldRows: r.oldRows, newRows: r.newRows
+  }));
+})();
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class TestJsDedupAndKeys(unittest.TestCase):
+    """The header-dedup and composite-key fixes must behave identically in the browser copy (Pally v0.1.6 blocker)."""
+
+    def test_dedup_and_key_parity(self):
+        us = "\u001f"
+        req = {
+            "headers": [["id", "id", "id_2"], ["1", "a", "x"]],
+            "oldG": [["k1", "k2", "v"], ["x" + us + "y", "z", "1"], ["x", "y" + us + "z", "2"]],
+            "newG": [["k1", "k2", "v"], ["x" + us + "y", "z", "1"], ["x", "y" + us + "z", "3"]],
+            "keys": ["k1", "k2"],
+        }
+        import diffsheet as d, json as J
+        with tempfile.TemporaryDirectory() as td:
+            req_p, out_p, script_p = (os.path.join(td, n) for n in ("req.json", "out.json", "h.js"))
+            with open(req_p, "w") as f: J.dump(req, f)
+            appjs = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.js")
+            with open(appjs) as f: src = f.read()
+            with open(script_p, "w") as f: f.write("global.document = { addEventListener: function () {} };\n" + src + HARNESS2)
+            subprocess.run(["node", script_p, req_p, out_p], check=True, timeout=120)
+            with open(out_p) as f: js = J.load(f)
+        self.assertEqual(js["cols"], ["id", "id_2", "id_2_2"])   # no aliasing in the browser either
+        to = d.read_table("o.csv", ("k1,k2,v\n" + "x" + us + "y,z,1\n" + "x,y" + us + "z,2\n").encode())
+        tn = d.read_table("n.csv", ("k1,k2,v\n" + "x" + us + "y,z,1\n" + "x,y" + us + "z,3\n").encode())
+        py = d.diff_tables(to, tn, ["k1", "k2"])
+        py_changed = [[d.key_text(c["key"]), [[x["col"], x["old"], x["new"]] for x in c["cells"]]] for c in py["changed"]]
+        self.assertEqual(js["changed"], py_changed)
+        self.assertEqual((js["oldRows"], js["newRows"]), (2, 2))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
