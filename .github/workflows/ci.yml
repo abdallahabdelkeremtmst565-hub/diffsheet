@@ -8,8 +8,8 @@ jobs:
       matrix:
         python: ["3.10", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Install openpyxl (builds the spreadsheet fixtures only)
@@ -19,8 +19,8 @@ jobs:
   browser:
     runs-on: ubuntu-24.04   # google-chrome is preinstalled on the runner
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Browser end-to-end test (pure-JS page, real UI)
