@@ -281,5 +281,71 @@ class CrEndingsAndKeyError(unittest.TestCase):
         else: self.fail("no error")
 
 
+class PallyV017(unittest.TestCase):
+    """Pally v0.1.6 release blocker: duplicate headers aliased columns (a changed cell reported no difference),
+    and composite keys joined with \\x1f collided when a cell contained the separator."""
+
+    def test_duplicate_header_suffix_never_aliases(self):   # the PoC: "id,id,id_2" became "id,id_2,id_2"
+        old = d.read_table("o.csv", b"id,id,id_2\n1,a,x\n")
+        new = d.read_table("n.csv", b"id,id,id_2\n1,a,y\n")
+        self.assertEqual(old[0], ["id", "id_2", "id_2_2"])   # loop-until-unique: every name is taken at most once
+        self.assertEqual(len(set(old[0])), 3)
+        r = d.diff_tables(old, new, ["id"])
+        self.assertEqual(len(r["changed"]), 1, "the change in the third column was silently lost to aliasing")
+        self.assertEqual(r["changed"][0]["cells"][0]["col"], "id_2_2")
+        self.assertEqual((r["changed"][0]["cells"][0]["old"], r["changed"][0]["cells"][0]["new"]), ("x", "y"))
+        old2 = d.read_table("o.csv", b"a,a,a,a\n1,2,3,4\n")
+        self.assertEqual(old2[0], ["a", "a_2", "a_3", "a_4"])
+        old3 = d.read_table("o.csv", b"a_2,a,a\n1,2,3\n")   # a real header already holds the first suffix
+        self.assertEqual(old3[0], ["a_2", "a", "a_3"])
+
+    def test_composite_key_with_unit_separator_no_collision(self):
+        k = "\x1f"
+        old = d.read_table("o.csv", ("k1,k2,v\n" + "x" + k + "y,z,1\n" + "x,y" + k + "z,2\n").encode())
+        new = d.read_table("n.csv", ("k1,k2,v\n" + "x" + k + "y,z,1\n" + "x,y" + k + "z,3\n").encode())
+        r = d.diff_tables(old, new, ["k1", "k2"])   # the join would have made both keys "x\\x1fy\\x1fz": a false duplicate
+        self.assertEqual((r["old_rows"], r["new_rows"]), (2, 2))
+        self.assertEqual(len(r["changed"]), 1)
+        self.assertEqual(r["changed"][0]["key"], ("x", "y" + k + "z"))
+        self.assertEqual(d.key_text(r["changed"][0]["key"]), "x | y" + k + "z")
+        dup = d.read_table("d.csv", ("k1,k2\n" + "x" + k + "y,z\n" + "x" + k + "y,z\n").encode())
+        with self.assertRaises(ValueError): d.diff_tables(dup, dup, ["k1", "k2"])   # real duplicates still fail loudly
+
+    def test_cli_output_path_must_not_be_an_input(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as td:
+            po, pn = os.path.join(td, "o.csv"), os.path.join(td, "n.csv")
+            open(po, "w").write(OLD); open(pn, "w").write(OLD)
+            for victim in (po, pn):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(d.main([po, pn, "--key", "id", "-o", victim]), 2)
+                self.assertEqual(open(po).read(), OLD)   # the input survived
+            link = os.path.join(td, "link.html"); os.symlink(po, link)   # a symlinked output is the same file
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(d.main([po, pn, "--key", "id", "-o", link]), 2)
+            self.assertEqual(open(po).read(), OLD)
+
+    def test_cli_checks_size_before_reading(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as td:
+            po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
+            open(po, "w").write(OLD)
+            with open(pn, "wb") as f: f.truncate(d.MAX_INPUT + 1)   # sparse: created instantly
+            t0 = time.time()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(d.main([po, pn, "--key", "id", "-o", pr]), 2)
+            self.assertLess(time.time() - t0, 5)   # rejected before 50 MB of zeros were parsed
+            self.assertFalse(os.path.exists(pr))
+
+    def test_report_write_leaves_no_tmp(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as td:
+            po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
+            open(po, "w").write(OLD); open(pn, "w").write(OLD)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(d.main([po, pn, "--key", "id", "-o", pr]), 0)
+            self.assertFalse(os.path.exists(pr + ".tmp")); self.assertTrue(os.path.getsize(pr) > 1000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
