@@ -3,7 +3,6 @@
 <body><pre id="out">RUNNING</pre>
 <script src="../app.js"></script>
 <script>
-// Fixtures embedded (no fetch/XHR): runs from file:// with no flags.
 // Fixture payloads injected by tests/browser_test.py as window.__B64 (generated fresh with openpyxl;
 // nothing binary in the repo). Runs from file:// with no fetch/XHR.
 const B64 = window.__B64 || (() => { throw new Error("selftest needs window.__B64: run it via tests/browser_test.py"); })();
@@ -112,6 +111,15 @@ try {
     dd.notes = [];
     const body = buildReportBody(dd, "o.csv", "n.csv", true);
     t("no truncation still reports No differences", body.includes("No differences")); }
+  // v0.1.13 parity fixtures: shared-string clip, malformed xlsx, ragged rows (py twins: class V0113 in test.py, same fixtures and expectations)
+  { const g = tableFromXlsx(b64bytes(B64["long_ss.xlsx"]));   // a 6,000-char shared string: openpyxl stores it in sharedStrings.xml
+    t("xlsx shared-string clip: TRUNCATED note matches the CLI text", g.note === "TRUNCATED: Cells longer than 5,000 characters were shortened.");
+    t("xlsx shared-string clip: value clipped to the cap", g.grid[1][1].length === 5000); }
+  { try { tableFromXlsx(b64bytes(B64["broken_method.xlsx"])); t("malformed xlsx: clean error, not a crash", false); }
+    catch (e) { t("malformed xlsx: clean error, not a crash", /unsupported compression method 99/.test(e.message)); } }
+  { const g = tableFromXlsx(b64bytes(B64["ragged.xlsx"]));   // rows of 3, 1 and 2 cells
+    const rt = readTable("r.xlsx", g.grid, g.note);
+    t("xlsx ragged rows: padded like the CLI", JSON.stringify(rt.cols) === '["a","b","c"]' && JSON.stringify(rt.body) === '[["1","",""],["2","x",""]]'); }
 } catch (e) {
   lines.push("FAIL exception: " + (e && e.message));
 }
