@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """DiffSheet tests: python3 test.py"""
 import io, time, unittest, zipfile, contextlib
+from pathlib import Path
 import diffsheet as d
 
 
@@ -228,7 +229,7 @@ class DiffTests(unittest.TestCase):
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
             po, pn = os.path.join(td, "o.csv"), os.path.join(td, "n.csv")
-            open(po, "w").write(OLD); open(pn, "w").write(OLD)
+            Path(po).write_text(OLD); Path(pn).write_text(OLD)
             for bad in ("nan", "inf", "-inf", "-1"):
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(d.main([po, pn, "--key", "id", "--tolerance=" + bad, "-o", os.path.join(td, "r.html")]), 2, bad)   # = form: "-1" is not mistaken for a flag
@@ -249,13 +250,13 @@ class DiffTests(unittest.TestCase):
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
             po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
-            open(po, "w").write(OLD)
-            open(pn, "w").write(OLD)
+            Path(po).write_text(OLD)
+            Path(pn).write_text(OLD)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 self.assertEqual(d.main([po, pn, "--key", "id", "-o", pr]), 0)
             self.assertIn("IDENTICAL", buf.getvalue())
-            open(pn, "w").write(OLD + "4,date,2.10,3\n")
+            Path(pn).write_text(OLD + "4,date,2.10,3\n")
             with contextlib.redirect_stdout(buf := io.StringIO()):
                 self.assertEqual(d.main([po, pn, "--key", "id", "-o", pr]), 1)
             self.assertIn("DIFFERENT", buf.getvalue())
@@ -316,21 +317,21 @@ class PallyV017(unittest.TestCase):
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
             po, pn = os.path.join(td, "o.csv"), os.path.join(td, "n.csv")
-            open(po, "w").write(OLD); open(pn, "w").write(OLD)
+            Path(po).write_text(OLD); Path(pn).write_text(OLD)
             for victim in (po, pn):
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(d.main([po, pn, "--key", "id", "-o", victim]), 2)
-                self.assertEqual(open(po).read(), OLD)   # the input survived
+                self.assertEqual(Path(po).read_text(), OLD)   # the input survived
             link = os.path.join(td, "link.html"); os.symlink(po, link)   # a symlinked output is the same file
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(d.main([po, pn, "--key", "id", "-o", link]), 2)
-            self.assertEqual(open(po).read(), OLD)
+            self.assertEqual(Path(po).read_text(), OLD)
 
     def test_cli_checks_size_before_reading(self):
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
             po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
-            open(po, "w").write(OLD)
+            Path(po).write_text(OLD)
             with open(pn, "wb") as f: f.truncate(d.MAX_INPUT + 1)   # sparse: created instantly
             t0 = time.time()
             with contextlib.redirect_stderr(io.StringIO()):
@@ -342,7 +343,7 @@ class PallyV017(unittest.TestCase):
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
             po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
-            open(po, "w").write(OLD); open(pn, "w").write(OLD)
+            Path(po).write_text(OLD); Path(pn).write_text(OLD)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(d.main([po, pn, "--key", "id", "-o", pr]), 0)
             self.assertFalse(os.path.exists(pr + ".tmp")); self.assertTrue(os.path.getsize(pr) > 1000)
@@ -372,7 +373,7 @@ class FuzzZipErrors(unittest.TestCase):
         import tempfile, os
         with tempfile.TemporaryDirectory() as td:
             po, pn = os.path.join(td, "o.xlsx"), os.path.join(td, "n.csv")
-            open(po, "wb").write(self._corrupt_xlsx("method")); open(pn, "w").write(OLD)
+            Path(po).write_bytes(self._corrupt_xlsx("method")); Path(pn).write_text(OLD)
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(d.main([po, pn, "--key", "id", "-o", os.path.join(td, "r.html")]), 2)
             self.assertIn("error:", err.getvalue())
@@ -385,13 +386,13 @@ class PallyV019(unittest.TestCase):
         import tempfile as tf, os
         with tf.TemporaryDirectory() as td:
             po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
-            open(po, "w").write(OLD); open(pn, "w").write(OLD)
+            Path(po).write_text(OLD); Path(pn).write_text(OLD)
             # a planted symlink at the OLD predictable temp path must NOT be followed into an input
             for victim in (po, pn):
                 os.symlink(victim, pr + ".tmp")
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(d.main([po, pn, "--key", "id", "-o", pr]), 0)
-                self.assertEqual(open(po).read(), OLD); self.assertEqual(open(pn).read(), OLD)   # both inputs intact
+                self.assertEqual(Path(po).read_text(), OLD); self.assertEqual(Path(pn).read_text(), OLD)   # both inputs intact
                 os.unlink(pr + ".tmp"); os.unlink(pr)
             leftovers = [f for f in os.listdir(td) if f.startswith(".diffsheet-")]
             self.assertEqual(leftovers, [])   # temp cleaned up after replace
@@ -400,7 +401,7 @@ class PallyV019(unittest.TestCase):
         import tempfile as tf, os
         with tf.TemporaryDirectory() as td:
             po, pn = os.path.join(td, "o.csv"), os.path.join(td, "n.csv")
-            open(po, "w").write(OLD)
+            Path(po).write_text(OLD)
             with open(pn, "wb") as f: f.truncate(d.MAX_INPUT + 1)
             real_getsize = os.path.getsize
             d_os = __import__("diffsheet").os
@@ -431,7 +432,7 @@ class PallyV019b(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             big_a, big_b = "x" * 5000 + "A", "x" * 5000 + "B"   # differ only past the 5,000-char clip
             po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
-            open(po, "w").write("id,v\n1," + big_a + "\n"); open(pn, "w").write("id,v\n1," + big_b + "\n")
+            Path(po).write_text("id,v\n1," + big_a + "\n"); Path(pn).write_text("id,v\n1," + big_b + "\n")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = d.main([po, pn, "--key", "id", "-o", pr])
@@ -450,6 +451,89 @@ class PallyV019b(unittest.TestCase):
         cell2 = [c for c in r2["changed"][0]["cells"] if c["col"] == "col_3"]
         self.assertEqual((cell2[0]["old"], cell2[0]["new"]), (None, "77"))
 
+
+class CapVerdictTests(unittest.TestCase):
+    """Every cap-driven truncation (row, column, cell, sheet) makes the verdict UNCLEAR, never IDENTICAL."""
+
+    def _run(self, old, new, caps, extra_args=()):
+        import tempfile, os
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        po, pn, out = (os.path.join(td.name, x) for x in ("o.csv", "n.csv", "r.html"))
+        Path(po).write_text(old); Path(pn).write_text(new)
+        for k, v in caps.items():
+            self.addCleanup(setattr, d, k, getattr(d, k)); setattr(d, k, v)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): rc = d.main([po, pn, "--key", "id", "-o", out, *extra_args])
+        return rc, buf.getvalue(), Path(out).read_text()
+
+    def _assert_unclear(self, rc, out, html):
+        self.assertEqual(rc, 2); self.assertIn("UNCLEAR", out); self.assertNotIn("IDENTICAL", out)
+        self.assertIn("Unclear", html); self.assertNotIn("No differences", html)   # the report file agrees with the CLI verdict
+
+    def test_row_cap_means_unclear(self):
+        old = "id,v\n" + "".join(f"{i},{i}\n" for i in range(1, 8))
+        self._assert_unclear(*self._run(old, old.replace("7,7", "7,99"), {"MAX_ROW_LOAD": 3}))
+
+    def test_column_cap_means_unclear(self):
+        old = "id,a,b,c\n1,x,y,z1\n"
+        self._assert_unclear(*self._run(old, old.replace("z1", "z2"), {"MAX_COLS": 3}))
+
+    def test_cell_cap_means_unclear(self):
+        old = "id,v\n" + "".join(f"{i},{i}\n" for i in range(1, 8))
+        self._assert_unclear(*self._run(old, old.replace("7,7", "7,99"), {"MAX_CELLS": 4}))
+
+    def test_cell_length_clip_means_unclear(self):
+        big_a, big_b = "x" * 6000 + "A", "x" * 6000 + "B"
+        self._assert_unclear(*self._run("id,v\n1," + big_a + "\n", "id,v\n1," + big_b + "\n", {}))
+
+    def test_sheet_cap_means_unclear(self):
+        try: import openpyxl
+        except ImportError: self.skipTest("openpyxl not installed")
+        import tempfile, os
+        def wb(path, tag):
+            w = openpyxl.Workbook(); w.active.title = "One"; w.active.append(["id", "v"]); w.active.append(["1", "same"])
+            s2 = w.create_sheet("Two"); s2.append(["id", "v"]); s2.append(["1", tag]); w.save(path)
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        po, pn, out = (os.path.join(td.name, x) for x in ("o.xlsx", "n.xlsx", "r.html"))
+        wb(po, "old"); wb(pn, "new")   # the difference lives on the second sheet, past the sheet cap
+        self.addCleanup(setattr, d, "MAX_SHEETS", d.MAX_SHEETS); d.MAX_SHEETS = 1
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): rc = d.main([po, pn, "--key", "id", "-o", out])
+        self._assert_unclear(rc, buf.getvalue(), Path(out).read_text())
+
+    def test_no_truncation_still_identical(self):
+        rc, out, html = self._run("id,v\n1,a\n", "id,v\n1,a\n", {"MAX_ROW_LOAD": 100, "MAX_COLS": 100, "MAX_CELLS": 10000})
+        self.assertEqual(rc, 0); self.assertIn("IDENTICAL", out); self.assertIn("No differences", html)
+
+def mixed_width_xlsx():   # the same logical fixture the browser selftest checks via tests/browser_test.py's mixed.xlsx payload
+    import io as _io
+    esc = lambda v: str(v).replace("&", "&amp;").replace("<", "&lt;")
+    col = lambda j: chr(65 + j) if j < 26 else "A" + chr(65 + j - 26)
+    parts = []; r = 0
+    for width, count in [(10, 3), (2, 30)]:
+        for _ in range(count):
+            r += 1
+            parts.append(f'<row r="{r}">' + "".join(f'<c r="{col(j)}{r}" t="inlineStr"><is><t>x</t></is></c>' for j in range(width)) + "</row>")
+    M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    buf = _io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("xl/workbook.xml", f'<workbook xmlns="{M}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", ("<worksheet xmlns=\"%s\"><sheetData>" % M + "".join(parts) + "</sheetData></worksheet>").encode())
+    return buf.getvalue()
+
+MIXED_NOTE = "TRUNCATED: Only the first 1 data rows were loaded (limits: 200,000 rows, 20 cells)."
+
+class XlsxRunningWidthTests(unittest.TestCase):
+    """Cyber v0.1.11 LOW: the kept-row rule spends the cell budget on a running width max (like _sheet_grid),
+    so 2 rows x 10 cols then 30 narrow rows with MAX_CELLS=20 keeps header + 1 row. tests/selftest.html asserts
+    the identical fixture and expectations in the browser (shared parity pair)."""
+
+    def test_mixed_width_running_max(self):
+        self.addCleanup(setattr, d, "MAX_CELLS", d.MAX_CELLS); d.MAX_CELLS = 20
+        g = next(iter(d.tables_from_xlsx(mixed_width_xlsx()).values()))
+        self.assertEqual([len(r) for r in g], [10, 10])   # header + one wide row
+        self.assertEqual(getattr(g, "note", ""), MIXED_NOTE)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
