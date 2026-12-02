@@ -76,7 +76,7 @@ class TestInvariants(unittest.TestCase):
         old = [["1", "a", "5.00", "1"], ["2", "b", "9.00", "1"]]
         new = [["1", "a", "5.05", "1"], ["2", "b", "9.20", "1"]]
         d = diff_tables(table(old), table(new), ["id"], tolerance=0.05)
-        self.assertEqual([c["key"] for c in d["changed"]], ["2"])   # only the row past tolerance
+        self.assertEqual([c["key"] for c in d["changed"]], [("2",)])   # only the row past tolerance (keys are tuples)
 
     def test_schema_changes_detected_and_ignorable(self):
         old = table(self.rows[:10])
@@ -97,7 +97,7 @@ class TestInvariants(unittest.TestCase):
             cols = ["id", "name", "price"]
             keep = [r for r in rows if rng.random() > 0.2]
             d = diff_tables((cols, rows, []), (cols, keep, []), ["id"])
-            self.assertEqual(keyset(d["removed"]), {r[0] for r in rows if r not in keep})
+            self.assertEqual(keyset(d["removed"]), {(r[0],) for r in rows if r not in keep})
             self.assertFalse(d["added"])
             self.assertFalse(d["changed"])
             self.assertEqual(d["old_rows"], n)
