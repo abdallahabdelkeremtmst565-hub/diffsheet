@@ -1,6 +1,14 @@
 "use strict";
 /* DiffSheet browser page: everything runs on this device. Files are read with FileReader and never sent anywhere. */
-const MAX_ROWS = 200000, MAX_CELLS = 2000000, MAX_COLS = 1000, MAX_INPUT = 50 * 1024 * 1024, MAX_CELL_CHARS = 5000, MAX_REPORT_ROWS = 1000;
+let MAX_ROWS = 200000, MAX_CELLS = 2000000, MAX_COLS = 1000, MAX_INPUT = 50 * 1024 * 1024, MAX_CELL_CHARS = 5000, MAX_REPORT_ROWS = 1000;
+function applyCapOverrides() {   // tests shrink the caps via window.DIFFSHEET_CAPS; production never sets it
+  if (typeof window === "undefined" || !window.DIFFSHEET_CAPS) return;
+  const o = window.DIFFSHEET_CAPS;
+  if (Number.isFinite(o.MAX_ROWS)) MAX_ROWS = o.MAX_ROWS;
+  if (Number.isFinite(o.MAX_CELLS)) MAX_CELLS = o.MAX_CELLS;
+  if (Number.isFinite(o.MAX_COLS)) MAX_COLS = o.MAX_COLS;
+  if (Number.isFinite(o.MAX_CELL_CHARS)) MAX_CELL_CHARS = o.MAX_CELL_CHARS;
+}
 
 // ---------- CSV ----------
 function sampleRows(text, d, maxRows) {
@@ -43,6 +51,7 @@ function sniffDelimiter(text) {
   return best;
 }
 function parseCSV(text) {
+  applyCapOverrides();
   text = text.replace(/^﻿/, "");
   const d = sniffDelimiter(text.slice(0, 4096));
   const out = []; let seen = 0, width = 0, wide = false, clipped = false;
@@ -51,7 +60,7 @@ function parseCSV(text) {
     seen++;
     if (row.length > MAX_COLS) { wide = true; row = row.slice(0, MAX_COLS); }
     width = Math.max(width, row.length);   // running max width: a narrow header cannot bypass the cell cap
-    if (out.length <= Math.min(MAX_ROWS, Math.floor(MAX_CELLS / Math.max(width, 1)))) {
+    if (out.length <= MAX_ROWS && (out.length + 1) * Math.max(width, 1) <= MAX_CELLS) {   // same kept-row rule as the CLI and the xlsx path: a row is kept only when the whole table still fits
       if (row.some(c => c.length > MAX_CELL_CHARS)) { clipped = true; row = row.map(c => c.length > MAX_CELL_CHARS ? c.slice(0, MAX_CELL_CHARS) : c); }
       out.push(row);
     }
@@ -76,9 +85,9 @@ function parseCSV(text) {
   row.push(cur);   // final flush: the last cell is still in cur when the file has no trailing newline
   pushRow(row);
   const notes = [];
-  if (wide) notes.push(`Only the first ${MAX_COLS.toLocaleString()} columns were loaded.`);
-  if (out.length < seen) notes.push(`Only the first ${(out.length - 1).toLocaleString()} of ${(seen - 1).toLocaleString()} data rows were loaded (limits: ${MAX_ROWS.toLocaleString()} rows, ${MAX_CELLS.toLocaleString()} cells).`);
-  if (clipped) notes.push(`Cells longer than ${MAX_CELL_CHARS.toLocaleString()} characters were shortened.`);
+  if (wide) notes.push(`TRUNCATED: Only the first ${MAX_COLS.toLocaleString()} columns were loaded.`);
+  if (out.length < seen) notes.push(`TRUNCATED: Only the first ${(out.length - 1).toLocaleString()} of ${(seen - 1).toLocaleString()} data rows were loaded (limits: ${MAX_ROWS.toLocaleString()} rows, ${MAX_CELLS.toLocaleString()} cells).`);
+  if (clipped) notes.push(`TRUNCATED: Cells longer than ${MAX_CELL_CHARS.toLocaleString()} characters were shortened.`);
   return { grid: out, note: notes.join(" ") };
 }
 
@@ -223,6 +232,7 @@ function xlSerial(v) {
   return x === Math.floor(x) ? day : `${day} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
 }
 function tableFromXlsx(buf, sheetName) {
+  applyCapOverrides();
   const files = unzip(buf);
   const dec = new TextDecoder();
   const read = n => { if (!files.has(n)) throw new Error(`file is missing the part ${n}`); return dec.decode(files.get(n)); };
@@ -263,6 +273,7 @@ function tableFromXlsx(buf, sheetName) {
     if (cx) [...cx.getElementsByTagName("xf")].forEach((xf, idx) => { if (isDate(+xf.getAttribute("numFmtId") || 0)) dateStyles.add(idx); });
   }
   const doc = parseXml(read(path), "sheet");
+  let maxWidth = 1;
   const grid = []; let seen = 0, clipped = false;
   for (const row of doc.getElementsByTagName("row")) {
     const cells = {};
@@ -281,16 +292,17 @@ function tableFromXlsx(buf, sheetName) {
     if (Object.keys(cells).length) {
       seen++;
       const width = Math.max(...Object.keys(cells).map(Number)) + 1;
-      if (grid.length <= MAX_ROWS && (grid.length + 1) * width <= MAX_CELLS) {
+      maxWidth = Math.max(maxWidth, width);   // running max, like the CLI: a wide early row narrows the budget for every later row
+      if (grid.length <= MAX_ROWS && (grid.length + 1) * maxWidth <= MAX_CELLS) {
         const arr = new Array(width).fill("");
         for (const k in cells) arr[k] = cells[k];
         grid.push(arr);
       }
     }
   }
-  let note = "";
-  if (seen > grid.length) note = `Only the first ${(grid.length - 1).toLocaleString()} data rows were loaded (limits: ${MAX_ROWS.toLocaleString()} rows, ${MAX_CELLS.toLocaleString()} cells).`;
-  if (clipped) note = (note + ` Cells longer than ${MAX_CELL_CHARS.toLocaleString()} characters were shortened.`).trim();
+  let note = "";   // no sheet-count note here: the page reads one picked sheet, so a big workbook is not truncated
+  if (seen > grid.length) note = (note + ` TRUNCATED: Only the first ${(grid.length - 1).toLocaleString()} data rows were loaded (limits: ${MAX_ROWS.toLocaleString()} rows, ${MAX_CELLS.toLocaleString()} cells).`).trim();
+  if (clipped) note = (note + ` TRUNCATED: Cells longer than ${MAX_CELL_CHARS.toLocaleString()} characters were shortened.`).trim();
   return { grid, note };
 }
 
@@ -480,8 +492,8 @@ function buildReportBody(d, oldName, newName, forFile) {
   for (const n of d.notes) h += `<p class="warn">${esc(n)}</p>`;
   if (d.dcCols.length) h += `<p class="warn">These columns were read with a comma as the decimal mark (for example 1,25 = 1.25): ${esc(d.dcCols.join(", "))}. If that is wrong, rerun with the decimal mark set to dot or comma.</p>`;
   if (!different) {
-    if (d.notes.some(n => n.includes("shortened")))   // cells were clipped to 5,000 chars: a difference past the clip would be invisible
-      h += `<p class="warn"><b>Unclear:</b> no difference in the first 5,000 characters of any cell, but longer cells were shortened - a difference past that point would not be seen. The files may differ.</p>`;
+    if (d.notes.some(n => n.includes("TRUNCATED:")))   // any cap-driven truncation can hide a difference
+      h += `<p class="warn"><b>Unclear:</b> no difference in the loaded data, but the notes above list data that was not loaded - a difference past the loaded part would not be seen. The files may differ.</p>`;
     else h += `<p class="ok">No differences. The two files match on every shared row, column and key.</p>`;
   }
   h += `<div class=cards><div class=card><b>${d.added.length.toLocaleString()}</b><span>added rows</span></div><div class=card><b>${d.removed.length.toLocaleString()}</b><span>removed rows</span></div><div class=card><b>${d.changed.length.toLocaleString()}</b><span>changed rows</span></div><div class=card><b>${nCells.toLocaleString()}</b><span>changed cells</span></div><div class=card><b>${nSchema.toLocaleString()}</b><span>schema changes</span></div></div>`;
