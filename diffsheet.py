@@ -13,7 +13,7 @@ Exit code 1 when the files differ, 0 when they are identical, 2 on errors.
 import argparse, csv, datetime, html, io, math, os, re, sys, tempfile, zipfile, zlib
 from xml.etree import ElementTree as ET
 
-__version__ = "0.1.16"
+__version__ = "0.1.18"
 
 MAX_COLS, MAX_SHEETS = 1000, 50
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
@@ -255,18 +255,33 @@ def _big_int(raw, dc):
         digits = s.lstrip("+-").lstrip("0") or "0"
         return ("-" + digits) if neg and digits != "0" else digits
 
+def _huge_int(ds):
+    """Sign+digits text as an int, chunked under the int-str cap: an exponent or mantissa of ANY length parses exactly
+    (a 6401-digit exponent must not raise ValueError - Pally v0.1.17). Mirrors BigInt(text) in app.js, which has no cap."""
+    neg = ds.startswith("-"); ds = ds.lstrip("+-").lstrip("0") or "0"
+    v = 0
+    for i in range(0, len(ds), 4000): v = v * 10 ** min(4000, len(ds) - i) + int(ds[i:i + 4000])   # each chunk is under the cap
+    return -v if neg else v
+
+def _huge_str(v):
+    """str() for ints of any length (the int-str cap applies to OUTPUT too). Mirrors BigInt.toString() in app.js."""
+    if -10 ** 4000 < v < 10 ** 4000: return str(v)
+    neg = v < 0; v = abs(v); parts = []
+    while v: v, r = divmod(v, 10 ** 4000); parts.append(str(r).zfill(4000))
+    return ("-" if neg else "") + ("".join(reversed(parts)).lstrip("0") or "0")
+
 BIGDEC_RE = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 def _canon_dec(s):
     """A number as canonical sign+digits+exponent text: equal values canonize equal however they were written
     (1.0 and 1.00 agree; 1.0000000000000001 and 1.0000000000000000 differ). Mirrors canonDec in app.js EXACTLY (Pally v0.1.16)."""
     neg = s.startswith("-"); s = s.lstrip("+-")
     mant, _, exp = s.lower().partition("e")
-    e = int(exp) if exp else 0
+    e = _huge_int(exp) if exp else 0   # chunked: a >6400-digit exponent must not raise (Pally v0.1.17); JS uses BigInt
     ip, _, fp = mant.partition(".")
     digits = (ip + fp).lstrip("0"); e -= len(fp)
     stripped = digits.rstrip("0"); e += len(digits) - len(stripped)
     if not stripped: return "0e0"
-    return ("-" if neg else "") + stripped + "e" + str(e)
+    return ("-" if neg else "") + stripped + "e" + _huge_str(e)
 
 def _big_dec(raw, dc):
     """A non-integer with more than 15 significant digits: a double rounds it (1.0000000000000001 and 1.0000000000000000
@@ -282,6 +297,35 @@ def _big_dec(raw, dc):
 def _exact_num(raw, dc):
     x = _big_int(raw, dc)
     return x if x is not None else _big_dec(raw, dc)
+
+def _canon_parts(c):
+    neg = c.startswith("-"); s = c[1:] if neg else c
+    ds, _, es = s.partition("e")
+    return neg, ds, _huge_int(es)
+
+def _exact_within_tol(ea, eb, tolerance):
+    """Exact |a-b| <= tol for exact-path values (canonical decimal text or ints), never through float (Pally v0.1.17:
+    the exact path used to be equality-only, so 1.0000000000000001 vs 1.0000000000000000 differed even with --tolerance 0.01).
+    Mirrors exactWithinTol in app.js EXACTLY."""
+    ca = ea if type(ea) is str else _canon_dec(str(ea))
+    cb = eb if type(eb) is str else _canon_dec(str(eb))
+    if ca == cb: return True   # canonical equality (all that tolerance 0 ever does)
+    if not math.isfinite(tolerance): return tolerance > 0   # +inf absorbs everything (the float path's rule); nan/negative never match
+    if tolerance <= 0: return False
+    (na, da, xa), (nb, db, xb), (_, dt, xt) = _canon_parts(ca), _canon_parts(cb), _canon_parts(_canon_dec(str(tolerance)))
+    adjA, adjB = xa + len(da), xb + len(db)   # adjusted exponents: |a| is about 10^(adjA-1)
+    cap = max(1000000, 4 * (len(da) + len(db)) + 4000)   # materialization stays proportional to the input
+    if abs(xa - xb) > cap:   # exponent strings 7+ digits: aligning would need 10**(astronomical) - decide by magnitude
+        return adjA < -1000 and adjB < -1000   # both below 1e-1000 << the smallest float tolerance; otherwise the larger one dwarfs any float tol
+    if max(xa, xb, xt) - min(xa, xb, xt) > cap:   # a SHARED huge exponent makes the ALIGNMENT scale, not the gap, astronomical (cyber v0.1.18): never materialize 10**(xa-emin)
+        if xt - max(xa, xb) > len(da) + len(db) + 1: return True   # the tolerance scale dwarfs both operands: |a-b| < 10**(max(adjA,adjB)+1) <= 10**xt <= tol
+        if min(xa, xb) - xt > len(dt) + 1: return False   # both operands dwarf the tolerance: aligned, their difference is a nonzero integer >= 10**(min(xa,xb)-xt) >> dt
+        # otherwise the margins are indecisive only because the operand gap is ~cap: every shift below is <= cap + digits + 18, so aligning stays bounded
+    emin = min(xa, xb, xt)
+    va = (-1 if na else 1) * _huge_int(da) * 10 ** (xa - emin)   # aligned to one integer scale: exact on both engines
+    vb = (-1 if nb else 1) * _huge_int(db) * 10 ** (xb - emin)
+    vt = _huge_int(dt) * 10 ** (xt - emin)
+    return abs(va - vb) <= vt
 
 # ---------- table reading ----------
 def read_table(filename, data, sheet=None):
@@ -385,7 +429,7 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
                         if abs(ea - eb) <= int(tolerance): continue   # integers: a fractional tolerance changes nothing at this scale
                         cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": eb - ea})
                     else:   # a decimal past 15 significant digits, a mixed pair, or canonical text past the int-str cap:
-                        if _canon_dec(str(ea)) == _canon_dec(str(eb)): continue   # canonical equality only - a float tolerance means nothing at this scale (v0.1.16), no delta digits
+                        if _exact_within_tol(ea, eb, tolerance): continue   # exact arithmetic, tolerance honored (v0.1.17), no delta digits at this scale
                         cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": None})
                 else:
                     if a_raw == b_raw: continue
