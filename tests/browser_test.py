@@ -65,7 +65,37 @@ try:
         return buf.getvalue()
     OLD_ROWS = [["id", "name", "price", "qty"], ["1", "apple", "1.25", "10"], ["2", "banana", "0.50", "20"], ["3", "cherry", "3.00", "5"]]
     NEW_ROWS = [["id", "name", "price", "qty"], ["1", "apple", "1.25", "10"], ["2", "banana", "0.75", "20"], ["4", "date", "2.10", "3"]]
-    payloads = {"old.xlsx": xlsx_openpyxl(OLD_ROWS), "new.xlsx": xlsx_openpyxl(NEW_ROWS), "old_stored.xlsx": xlsx_inline(OLD_ROWS)}
+    def xlsx_two_sheets():
+        esc2 = lambda v: str(v).replace("&", "&amp;").replace("<", "&lt;")
+        def sheet_xml(rows):
+            return ("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                    + "".join(f'<row r="{i + 1}">' + "".join(f'<c r="{chr(65 + j)}{i + 1}" t="inlineStr"><is><t>{esc2(v)}</t></is></c>' for j, v in enumerate(row)) + "</row>" for i, row in enumerate(rows))
+                    + "</sheetData></worksheet>")
+        M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("xl/workbook.xml", f'<workbook xmlns="{M}" xmlns:r="{R}"><sheets><sheet name="One" sheetId="1" r:id="rId1"/><sheet name="Two" sheetId="2" r:id="rId2"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="x" Target="worksheets/sheet2.xml"/></Relationships>')
+            z.writestr("xl/worksheets/sheet1.xml", sheet_xml([["id", "v"], ["1", "same"]]).encode())
+            z.writestr("xl/worksheets/sheet2.xml", sheet_xml([["id", "v"], ["1", "hidden"]]).encode())
+        return buf.getvalue()
+    def xlsx_mixed_width():
+        esc3 = lambda v: str(v).replace("&", "&amp;").replace("<", "&lt;")
+        col = lambda j: chr(65 + j) if j < 26 else "A" + chr(65 + j - 26)
+        parts = []; r = 0
+        for width, count in [(10, 3), (2, 30)]:
+            for _ in range(count):
+                r += 1
+                parts.append(f'<row r="{r}">' + "".join(f'<c r="{col(j)}{r}" t="inlineStr"><is><t>x</t></is></c>' for j in range(width)) + "</row>")
+        M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("xl/workbook.xml", f'<workbook xmlns="{M}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x" Target="worksheets/sheet1.xml"/></Relationships>')
+            z.writestr("xl/worksheets/sheet1.xml", ("<worksheet xmlns=\"%s\"><sheetData>" % M + "".join(parts) + "</sheetData></worksheet>").encode())
+        return buf.getvalue()
+    payloads = {"old.xlsx": xlsx_openpyxl(OLD_ROWS), "new.xlsx": xlsx_openpyxl(NEW_ROWS), "old_stored.xlsx": xlsx_inline(OLD_ROWS), "two_sheets.xlsx": xlsx_two_sheets(), "mixed.xlsx": xlsx_mixed_width()}
     b64 = {k: base64.b64encode(v).decode() for k, v in payloads.items()}
     send("Page.addScriptToEvaluateOnNewDocument", {"source": "window.__B64 = " + json.dumps(b64) + ";"})   # in place before any page script runs
     send("Page.navigate", {"url": "file://" + os.path.join(HERE, "selftest.html")})
