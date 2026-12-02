@@ -78,6 +78,40 @@ try {
   { t("malformed commas refused, not stripped (numparse)", num("1,2,3") === null && num("1,2,3", true) === null && num("1,23,456") === null); }
   { t("underflow to zero refused (numparse)", num("1e-999") === null && num("-1e-999") === null); }
   { t("known comma shapes still parse (numparse)", num("0,001") === 0.001 && num("1,234") === 1234 && num("1.234,56") === 1234.56 && num("1,25", true) === 1.25); }
+  // v0.1.11: every cap-driven truncation is marked TRUNCATED, and the report says Unclear, never "No differences"
+  const capsWith = o => Object.assign({ MAX_ROWS: 200000, MAX_CELLS: 2000000, MAX_COLS: 1000, MAX_CELL_CHARS: 5000 }, o);   // full defaults + one override: a shrunk cap must never leak into the next check
+  const resetCaps = () => { window.DIFFSHEET_CAPS = capsWith({}); };
+  const csv10 = "id,v\n" + Array.from({length: 10}, (_, i) => (i + 1) + "," + (i + 1)).join("\n") + "\n";
+  { window.DIFFSHEET_CAPS = capsWith({ MAX_ROWS: 3 });
+    const g = parseCSV(csv10);
+    t("row cap: TRUNCATED note, 3 data rows kept", g.note.startsWith("TRUNCATED:") && g.grid.length === 4); resetCaps(); }
+  { window.DIFFSHEET_CAPS = capsWith({ MAX_COLS: 2 });
+    const g = parseCSV("id,a,b,c\n1,x,y,z\n");
+    t("column cap: TRUNCATED note, 2 columns kept", g.note.startsWith("TRUNCATED:") && g.grid[0].length === 2); resetCaps(); }
+  { window.DIFFSHEET_CAPS = capsWith({ MAX_CELLS: 4 });
+    const g = parseCSV(csv10);
+    t("cell cap: TRUNCATED note, table still fits", g.note.startsWith("TRUNCATED:") && g.grid.length === 2); resetCaps(); }
+  { window.DIFFSHEET_CAPS = capsWith({ MAX_CELL_CHARS: 10 });
+    const g = parseCSV("id,v\n1," + "x".repeat(30) + "\n");
+    t("cell length cap: TRUNCATED note, cell clipped", g.note.startsWith("TRUNCATED:") && g.grid[1][1].length === 10); resetCaps(); }
+  { window.DIFFSHEET_CAPS = capsWith({ MAX_CELLS: 20 });   // py twin: XlsxRunningWidthTests in test.py, same fixture and expectations
+    const g = tableFromXlsx(b64bytes(B64["mixed.xlsx"]));
+    t("xlsx running width max: header + 1 wide row kept", g.grid.length === 2 && g.grid[0].length === 10 && g.grid[1].length === 10);
+    t("xlsx running width max: TRUNCATED note matches the CLI text", g.note === "TRUNCATED: Only the first 1 data rows were loaded (limits: 200,000 rows, 20 cells).");
+    resetCaps(); }
+  { window.DIFFSHEET_CAPS = capsWith({ MAX_ROWS: 3 });
+    const g1 = parseCSV(csv10), g2 = parseCSV(csv10);
+    const t1 = readTable("o.csv", g1.grid, g1.note), t2 = readTable("n.csv", g2.grid, g2.note);
+    const dd = diffTables(t1, t2, ["id"], 0, [], "auto");
+    dd.notes = t1.notes.concat(t2.notes);
+    const body = buildReportBody(dd, "o.csv", "n.csv", true);
+    t("truncated identical files report Unclear, not No differences", body.includes("Unclear") && !body.includes("No differences"));
+    resetCaps(); }
+  { const g1 = parseCSV(csv10), g2 = parseCSV(csv10);
+    const dd = diffTables(readTable("o.csv", g1.grid, g1.note), readTable("n.csv", g2.grid, g2.note), ["id"], 0, [], "auto");
+    dd.notes = [];
+    const body = buildReportBody(dd, "o.csv", "n.csv", true);
+    t("no truncation still reports No differences", body.includes("No differences")); }
 } catch (e) {
   lines.push("FAIL exception: " + (e && e.message));
 }
