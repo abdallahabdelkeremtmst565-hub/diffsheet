@@ -109,5 +109,45 @@ class TestJsDedupAndKeys(unittest.TestCase):
         self.assertEqual(js["oneSided"], [[d.key_text(c["key"]), [[x["col"], x["old"], x["new"]] for x in c["cells"]]] for c in pyo["changed"]])
 
 
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class CapNotesParity(unittest.TestCase):
+    """With the caps shrunk, the Python and JS loaders must truncate identically and say so with the same note."""
+
+    CASES = [
+        ("row cap", "a,b\n" + "1,2\n" * 10, {"MAX_ROWS": 3}, {"MAX_ROW_LOAD": 3}),
+        ("column cap", "a,b,c,d\n1,2,3,4\n5,6,7,8\n", {"MAX_COLS": 2}, {"MAX_COLS": 2}),
+        ("cell count cap", "a,b\n" + "1,2\n" * 10, {"MAX_CELLS": 4}, {"MAX_CELLS": 4}),
+        ("cell length cap", "a\n" + "x" * 30 + "\n", {"MAX_CELL_CHARS": 10}, {"MAX_CELL_CHARS": 10}),
+        ("no truncation", "a,b\n1,2\n", {"MAX_ROWS": 50}, {"MAX_ROW_LOAD": 50}),
+    ]
+
+    def test_cap_grids_and_notes_match(self):
+        import json, subprocess, tempfile, os
+        import diffsheet as d
+        for name, text, js_caps, py_caps in self.CASES:
+            with self.subTest(case=name):
+                saved = {k: getattr(d, k) for k in py_caps}
+                for k, v in py_caps.items(): setattr(d, k, v)
+                try: g = d.rows_from_csv(text.encode())
+                finally:
+                    for k, v in saved.items(): setattr(d, k, v)
+                py = {"grid": [list(r) for r in g], "note": getattr(g, "note", "")}
+                here = os.path.dirname(os.path.abspath(__file__))
+                with open(os.path.join(here, "app.js")) as f: src = f.read()
+                driver = ("global.window = {DIFFSHEET_CAPS: " + json.dumps(js_caps) + "};\n"
+                          "global.document = { addEventListener: function () {} };\n"   # app.js touches the DOM only inside its DOMContentLoaded callback
+                          + src +
+                          ";const fs = require('fs');"
+                          "const g = parseCSV(fs.readFileSync(process.argv[2], 'utf8'));"
+                          "console.log(JSON.stringify({grid: g.grid, note: g.note}));")
+                with tempfile.TemporaryDirectory() as td:
+                    sp, cp = os.path.join(td, "d.js"), os.path.join(td, "in.csv")
+                    open(sp, "w").write(driver); open(cp, "w").write(text)
+                    out = subprocess.run(["node", sp, cp], check=True, capture_output=True, text=True, timeout=60)
+                js = json.loads(out.stdout)
+                self.assertEqual(py["grid"], js["grid"], "grids diverge")
+                self.assertEqual(py["note"], js["note"], "notes diverge")
+                if name != "no truncation": self.assertTrue(js["note"].startswith("TRUNCATED:"), js["note"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
