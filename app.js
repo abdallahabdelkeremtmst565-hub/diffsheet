@@ -430,6 +430,14 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
         cells.push({ col: c, old: aRaw, new: bRaw, delta: null });
       }
     }
+    for (const c of removedCols) {   // columns only one side has: the values are still data - show them in the row details
+      const v = orow[oi[c]];
+      if (v.trim() !== "") cells.push({ col: c, old: v, new: null, delta: null });
+    }
+    for (const c of addedCols) {
+      const v = nrow[ni[c]];
+      if (v.trim() !== "") cells.push({ col: c, old: null, new: v, delta: null });
+    }
     if (cells.length) changed.push({ key: k, cells });
   }
   return { keys, tolerance, ignore, decimal, oldRows: oldT.body.length, newRows: newT.body.length,
@@ -471,7 +479,11 @@ function buildReportBody(d, oldName, newName, forFile) {
     + `<br>Made ${new Date().toISOString().slice(0, 16).replace("T", " ")} by DiffSheet &middot; ${d.oldRows.toLocaleString()} rows old, ${d.newRows.toLocaleString()} rows new</p>`;
   for (const n of d.notes) h += `<p class="warn">${esc(n)}</p>`;
   if (d.dcCols.length) h += `<p class="warn">These columns were read with a comma as the decimal mark (for example 1,25 = 1.25): ${esc(d.dcCols.join(", "))}. If that is wrong, rerun with the decimal mark set to dot or comma.</p>`;
-  if (!different) h += `<p class="ok">No differences. The two files match on every shared row, column and key.</p>`;
+  if (!different) {
+    if (d.notes.some(n => n.includes("shortened")))   // cells were clipped to 5,000 chars: a difference past the clip would be invisible
+      h += `<p class="warn"><b>Unclear:</b> no difference in the first 5,000 characters of any cell, but longer cells were shortened - a difference past that point would not be seen. The files may differ.</p>`;
+    else h += `<p class="ok">No differences. The two files match on every shared row, column and key.</p>`;
+  }
   h += `<div class=cards><div class=card><b>${d.added.length.toLocaleString()}</b><span>added rows</span></div><div class=card><b>${d.removed.length.toLocaleString()}</b><span>removed rows</span></div><div class=card><b>${d.changed.length.toLocaleString()}</b><span>changed rows</span></div><div class=card><b>${nCells.toLocaleString()}</b><span>changed cells</span></div><div class=card><b>${nSchema.toLocaleString()}</b><span>schema changes</span></div></div>`;
   if (nSchema) {
     h += "<h2>Schema changes</h2><table><thead><tr><th>change</th><th>column</th><th>where</th></tr></thead><tbody>"
@@ -487,7 +499,8 @@ function buildReportBody(d, oldName, newName, forFile) {
             const cls = cell.delta > 0 ? "pos" : "neg", sign = cell.delta > 0 ? "+" : "-";
             delta = `<span class="delta ${cls}">${sign}${esc(fmtNum(Math.abs(cell.delta)))}</span>`;
           }
-          return `<tr><td><span class=key>${esc(keyText(ch.key))}</span></td><td>${esc(cell.col)}</td><td class=c>${esc(cell.old)}</td><td class=c>${esc(cell.new)}</td><td>${delta}</td></tr>`;
+          const noCol = '<span class=mut>(no such column)</span>';   // one-sided column: say so, never blank
+          return `<tr><td><span class=key>${esc(keyText(ch.key))}</span></td><td>${esc(cell.col)}</td><td class=c>${cell.old !== null ? esc(cell.old) : noCol}</td><td class=c>${cell.new !== null ? esc(cell.new) : noCol}</td><td>${delta}</td></tr>`;
         }).join("")).join("") + "</tbody></table>" + capNote(shown.length, d.changed.length, "changed rows");
   }
   for (const [label, cls, rowsSrc, cols] of [["Added rows", "a", d.added, d.newCols], ["Removed rows", "d", d.removed, d.oldCols]]) {
