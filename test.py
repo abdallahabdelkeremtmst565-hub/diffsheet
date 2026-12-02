@@ -622,7 +622,7 @@ class V0114BigIntPrecision(unittest.TestCase):
         self.assertEqual(r["changed"][0]["cells"][0]["delta"], -992800745259007)
         html = d.render_html(r, "o.csv", "n.csv")
         self.assertIn("-992,800,745,259,007", html)   # every digit, grouped - no float noise
-        self.assertIn("Integers with more than 15 digits were compared exactly", html)
+        self.assertIn("Numbers with more than 15 significant digits were compared exactly", html)
         self.assertIn("acct", html)
 
     def test_fmt_num_int(self):
@@ -704,5 +704,58 @@ class V0115IntCapAndZipEof(unittest.TestCase):
         else:
             self.fail("a mid-stream EOF must surface as ValueError")
 
+class V0116(unittest.TestCase):
+    """Pally v0.1.16: decimals past 15 significant digits compare exactly (a float rounds them), invalid xlsx
+    shared-string references read as empty on both engines, and the zip-bomb caps are pinned by tests."""
+
+    def test_high_precision_decimals_compared_exactly(self):
+        old = b"id,price\n1,1.0000000000000001\n2,5\n"; new = b"id,price\n1,1.0000000000000000\n2,5\n"
+        r = d.diff_tables(d.read_table("o.csv", old), d.read_table("n.csv", new), ["id"], 0.0)
+        self.assertTrue(d.is_different(r))   # the reproduction: through float both read as 1.0 and matched at tolerance 0
+        cell = r["changed"][0]["cells"][0]
+        self.assertEqual((cell["old"], cell["new"]), ("1.0000000000000001", "1.0000000000000000"))
+        self.assertIsNone(cell["delta"])   # no delta digits at this scale
+        self.assertEqual(r["precision_cols"], ["price"])
+        same = d.diff_tables(d.read_table("o.csv", old), d.read_table("n.csv", old), ["id"], 0.0)
+        self.assertFalse(d.is_different(same))
+        eq = d.diff_tables(d.read_table("o.csv", b"id,v\n1,1.00000000000000001e5\n"), d.read_table("n.csv", b"id,v\n1,100000.000000000001\n"), ["id"], 0.0)
+        self.assertFalse(d.is_different(eq))   # the same value in another notation canonizes equal
+        mix = d.diff_tables(d.read_table("o.csv", b"id,v\n1,123456789012345678.5\n"), d.read_table("n.csv", b"id,v\n1,123456789012345678\n"), ["id"], 0.0)
+        self.assertTrue(d.is_different(mix))   # decimal vs integer at the same scale: the .5 is real data
+        self.assertIsNone(mix["changed"][0]["cells"][0]["delta"])
+
+    def test_fifteen_significant_digits_stay_on_the_float_path(self):
+        r = d.diff_tables(d.read_table("o.csv", b"id,v\n1,1.23456789012345\n"), d.read_table("n.csv", b"id,v\n1,1.23456789012346\n"), ["id"], 0.0)
+        self.assertEqual(r["precision_cols"], [])   # 15 significant digits: a double still holds these
+        self.assertIsNotNone(r["changed"][0]["cells"][0]["delta"])
+
+    def test_precision_warning_names_numbers(self):
+        r = d.diff_tables(d.read_table("o.csv", b"id,v\n1,1.0000000000000001\n"), d.read_table("n.csv", b"id,v\n1,2\n"), ["id"], 0.0)
+        html = d.render_html(r, "o.csv", "n.csv")
+        self.assertIn("Numbers with more than 15 significant digits were compared exactly", html)
+        self.assertIn("v", r["precision_cols"])
+
+    def test_invalid_shared_string_indexes_are_empty(self):
+        from test_js_parity import _crafted_ss_xlsx   # refs -1, 1.5 and 999 are invalid; 0 and 1 are not
+        cols, rows, _ = d.read_table("f.xlsx", _crafted_ss_xlsx())
+        self.assertEqual(list(cols), ["col_1", "col_2", "col_3", "beta"])   # -1 no longer wraps to the LAST string (fabricated data)
+        self.assertEqual([list(r) for r in rows], [["alpha", "", "", ""]])
+
+    def test_zip_bomb_caps(self):
+        import io, zipfile
+        def build(entries):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for n, b in entries: z.writestr(n, b)
+            return buf.getvalue()
+        with self.assertRaises(ValueError) as cm:   # over 100:1 compression on a part over 1 MB
+            d.safe_zip(build([("big.xml", b"0" * (2 * 1024 * 1024))]))
+        self.assertIn("zip bomb", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:   # total uncompressed over 200 MB, each part at exactly 1 MB (under the ratio trigger)
+            d.safe_zip(build([("p%03d.xml" % i, b"0" * (1024 * 1024)) for i in range(201)]))
+        self.assertIn("too large", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:   # over 5000 parts
+            d.safe_zip(build([("p%d" % i, b"x") for i in range(5001)]))
+        self.assertIn("too many parts", str(cm.exception))
 if __name__ == "__main__":
     unittest.main(verbosity=1)
