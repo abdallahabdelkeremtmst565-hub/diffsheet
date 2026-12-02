@@ -6,6 +6,12 @@ import json, os, shutil, subprocess, tempfile, unittest
 from numparse import num, num_eu
 from test_numparse_diff import corpus
 
+def _importable(mod):
+    try:
+        __import__(mod); return True
+    except ImportError: return False
+
+
 HARNESS = r"""
 ;(function () {
   const fs = require("fs");
@@ -148,6 +154,198 @@ class CapNotesParity(unittest.TestCase):
                 self.assertEqual(py["grid"], js["grid"], "grids diverge")
                 self.assertEqual(py["note"], js["note"], "notes diverge")
                 if name != "no truncation": self.assertTrue(js["note"].startswith("TRUNCATED:"), js["note"])
+
+
+HARNESS_BIGINT = r"""
+;(function () {
+  const fs = require("fs");
+  const req = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  const out = req.cases.map(c => {
+    const oldT = readTable("o.csv", c.oldG, ""), newT = readTable("n.csv", c.newG, "");
+    const r = diffTables(oldT, newT, ["id"], c.tolerance || 0, [], c.decimal || "auto");
+    return {
+      changed: r.changed.map(ch => [keyText(ch.key), ch.cells.map(x => [x.col, x.old, x.new, x.delta === null ? null : String(x.delta)])]),
+      precisionCols: r.precisionCols
+    };
+  });
+  fs.writeFileSync(process.argv[3], JSON.stringify(out));
+})();
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class TestJsBigIntParity(unittest.TestCase):
+    """Pally v0.1.14: >15-digit integers are compared exactly on BOTH copies (int in Python, BigInt in JS) -
+    a float would call 9007199254740993 and 9007199254740994 equal. The exact delta must agree digit for digit."""
+
+    CASES = [
+        {"oldG": [["id", "acct"], ["1", "9007199254740993"]], "newG": [["id", "acct"], ["1", "9007199254740994"]]},
+        {"oldG": [["id", "acct"], ["1", "9007199254740993"]], "newG": [["id", "acct"], ["1", "9007199254740993"]]},
+        {"oldG": [["id", "acct"], ["1", "9007199254740993"]], "newG": [["id", "acct"], ["1", "9,007,199,254,740,993"]]},
+        {"oldG": [["id", "acct"], ["1", "10000000000000000"]], "newG": [["id", "acct"], ["1", "9007199254740993"]]},
+        {"oldG": [["id", "acct"], ["1", "9007199254740993"]], "newG": [["id", "acct"], ["1", "9007199254740995"]], "tolerance": 2},
+        {"oldG": [["id", "acct"], ["1", "9007199254740993"]], "newG": [["id", "acct"], ["1", "9007199254740995"]], "tolerance": 1},
+        {"oldG": [["id", "acct"], ["1", "9007199254740993"]], "newG": [["id", "acct"], ["1", "pending"]]},
+        {"oldG": [["id", "acct"], ["1", "999999999999999"]], "newG": [["id", "acct"], ["1", "999999999999998"]]},   # 15 digits: float path both sides
+        # a header named 'constructor' must not hit the Object prototype in JS (was a crash): py dicts never had the bug
+        {"oldG": [["id", "constructor"], ["1", "9007199254740993"]], "newG": [["id", "constructor"], ["1", "9007199254740994"]]},
+        # v0.1.15: 5000-digit integers - over the CPython int-str cap; BigInt has no such cap, both must stay exact
+        {"oldG": [["id", "acct"], ["1", "9" * 4999 + "3"]], "newG": [["id", "acct"], ["1", "9" * 4999 + "4"]]},
+        {"oldG": [["id", "acct"], ["1", "9" * 5000]], "newG": [["id", "acct"], ["1", "9" * 5000]]},
+        {"oldG": [["id", "acct"], ["1", "0" * 100 + "9" * 4900]], "newG": [["id", "acct"], ["1", "9" * 4900]]},   # leading zeros canonicalize away
+    ]
+
+    def test_big_int_parity(self):
+        import diffsheet as d, json as J
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "app.js")) as f: src = f.read()
+        with tempfile.TemporaryDirectory() as td:
+            req_p, out_p, script_p = (os.path.join(td, n) for n in ("req.json", "out.json", "h.js"))
+            with open(req_p, "w") as f: J.dump({"cases": self.CASES}, f)
+            with open(script_p, "w") as f:
+                f.write("global.document = { addEventListener: function () {} };\n" + src + HARNESS_BIGINT)
+            subprocess.run(["node", script_p, req_p, out_p], check=True, timeout=120)
+            with open(out_p) as f: js = J.load(f)
+        import csv as _csv, io as _io
+        def grid_bytes(g):
+            buf = _io.StringIO(); _csv.writer(buf, lineterminator="\n").writerows(g)
+            return buf.getvalue().encode()
+        for case, j in zip(self.CASES, js):
+            with self.subTest(case=case["oldG"][1][-1]):
+                to = d.read_table("o.csv", grid_bytes(case["oldG"]))
+                tn = d.read_table("n.csv", grid_bytes(case["newG"]))
+                r = d.diff_tables(to, tn, ["id"], tolerance=case.get("tolerance", 0), decimal=case.get("decimal", "auto"))
+                py_changed = [[d.key_text(c["key"]), [[x["col"], x["old"], x["new"], x["delta"]] for x in c["cells"]]] for c in r["changed"]]
+                self.assertEqual(len(j["changed"]), len(py_changed), "changed row sets diverge")
+                for (jk, jcells), (pk, pcells) in zip(j["changed"], py_changed):
+                    self.assertEqual(jk, pk)
+                    for (jc, jo, jn, jd), (pc, po, pn, pd) in zip(jcells, pcells):
+                        self.assertEqual((jc, jo, jn), (pc, po, pn), "changed cell identity diverges")
+                        if pd is None: self.assertIsNone(jd)
+                        elif isinstance(pd, int): self.assertEqual(jd, str(pd), "an exact big-int delta must agree digit for digit")
+                        else: self.assertEqual(float(jd), pd)   # the ordinary float path: compare numerically (-1 == -1.0)
+                self.assertEqual(j["precisionCols"], r["precision_cols"])
+
+
+def _xlsx_bytes(rows):
+    """A workbook built in the test (openpyxl) - no binary fixtures in the repo."""
+    from openpyxl import Workbook
+    import io as _io
+    wb = Workbook(); ws = wb.active
+    for r in rows: ws.append(r)
+    buf = _io.BytesIO(); wb.save(buf)
+    return buf.getvalue()
+
+
+def _py_xlsx_verdict(xo, xn, caps):
+    import diffsheet as d
+    saved = {k: getattr(d, k) for k in ("MAX_ROW_LOAD",)}
+    d.MAX_ROW_LOAD = caps["MAX_ROWS"]
+    try:
+        r = d.diff_tables(d.read_table("o.xlsx", xo), d.read_table("n.xlsx", xn), ["id"])
+    finally:
+        for k, v in saved.items(): setattr(d, k, v)
+    return (("different" if d.is_different(r) else "unclear" if any("TRUNCATED:" in n for n in r["notes"]) else "identical"), r["notes"])
+
+
+def _chrome():
+    import shutil as _sh
+    return next((c for c in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser") if _sh.which(c)), None)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+@unittest.skipUnless(_chrome() and _importable("websocket") and _importable("openpyxl"), "needs Chrome + websocket-client + openpyxl (CI browser job)")
+class TestJsXlsxVerdictParity(unittest.TestCase):
+    """Pally v0.1.14: with the caps shrunk, the final verdict on XLSX inputs must match between the CLI and the
+    browser page: a difference past the loaded part is UNCLEAR on both, inside it DIFFERENT on both, otherwise
+    IDENTICAL. The browser side runs in real headless Chrome (tableFromXlsx needs DOMParser; a stubbed XML parser
+    would test the stub, not the page)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import subprocess as sp, tempfile as tf, time as t, urllib.request as ur, json as J
+        import websocket
+        cls._chrome_log = tf.NamedTemporaryFile(mode="w+", prefix="dsv-chrome-", suffix=".log", delete=False)
+        cls._profile = tf.mkdtemp(prefix="dsv-chrome-profile-")
+        cls._proc = sp.Popen([_chrome(), "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                              "--remote-debugging-port=0", f"--user-data-dir={cls._profile}", "about:blank"],
+                             stdout=sp.DEVNULL, stderr=cls._chrome_log)
+        # with port 0 Chrome picks a free port and writes it to DevToolsActivePort in the profile
+        port = None
+        for _ in range(60):
+            try:
+                port = int(open(os.path.join(cls._profile, "DevToolsActivePort")).readline().strip()); break
+            except Exception:
+                if cls._proc.poll() is not None:
+                    cls._chrome_log.seek(0); raise RuntimeError("Chrome died: " + cls._chrome_log.read()[-1500:])
+                t.sleep(0.25)
+        tabs = J.load(ur.urlopen(f"http://127.0.0.1:{port}/json"))
+        cls._ws = websocket.create_connection([x for x in tabs if x["type"] == "page"][0]["webSocketDebuggerUrl"]); cls._ws.settimeout(30)
+        cls._n = 0
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.js")) as f:
+            cls._appjs = f.read()
+        cls._eval("(function(){ return 1; })()")
+        cls._eval(cls._appjs)   # about:blank: DOMContentLoaded wiring never runs, the pure functions are all we need
+
+    @classmethod
+    def tearDownClass(cls):
+        try: cls._ws.close()
+        except Exception: pass
+        cls._proc.terminate()
+
+    @classmethod
+    def _eval(cls, expr):
+        import json as J
+        cls._n += 1
+        cls._ws.send(J.dumps({"id": cls._n, "method": "Runtime.evaluate",
+                              "params": {"expression": expr, "awaitPromise": True, "returnByValue": True}}))
+        while True:
+            r = J.loads(cls._ws.recv())
+            if r.get("id") == cls._n:
+                if "exceptionDetails" in r.get("result", {}): raise RuntimeError(J.dumps(r["result"]["exceptionDetails"])[:600])
+                return r.get("result", {}).get("result", {}).get("value")
+
+    def _js_verdict(self, xo, xn, caps):
+        import base64, json as J
+        expr = """
+(function () {
+  window.DIFFSHEET_CAPS = %s;
+  const load = b64 => {
+    const raw = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    const t = tableFromXlsx(raw, null);
+    return readTable("f.xlsx", t.grid, t.note);
+  };
+  const oldT = load(%s), newT = load(%s);
+  const r = diffTables(oldT, newT, ["id"], 0, [], "auto");
+  const different = !!(r.added.length || r.removed.length || r.changed.length || r.addedCols.length || r.removedCols.length);
+  return { verdict: different ? "different" : (r.notes.some(n => n.includes("TRUNCATED:")) ? "unclear" : "identical"), notes: r.notes };
+})()""" % (J.dumps(caps), J.dumps(base64.b64encode(xo).decode()), J.dumps(base64.b64encode(xn).decode()))
+        return self._eval(expr)
+
+    def _run(self, rows_old, rows_new, caps):
+        xo, xn = _xlsx_bytes(rows_old), _xlsx_bytes(rows_new)
+        pv, pn = _py_xlsx_verdict(xo, xn, caps)
+        js = self._js_verdict(xo, xn, caps)
+        return pv, js["verdict"], pn, js["notes"]
+
+    def test_difference_past_the_cap_is_unclear_on_both(self):
+        rows_o = [["id", "v"]] + [[str(i), str(i)] for i in range(1, 11)]
+        rows_n = [list(r) for r in rows_o]; rows_n[9][1] = "changed"   # past the shrunk cap
+        pv, jv, pn, jn = self._run(rows_o, rows_n, {"MAX_ROWS": 4})
+        self.assertEqual((pv, jv), ("unclear", "unclear"))
+        self.assertEqual(pn, jn, "truncation note text diverges")
+
+    def test_difference_inside_the_cap_is_different_on_both(self):
+        rows_o = [["id", "v"]] + [[str(i), str(i)] for i in range(1, 11)]
+        rows_n = [list(r) for r in rows_o]; rows_n[1][1] = "changed"
+        pv, jv, _, _ = self._run(rows_o, rows_n, {"MAX_ROWS": 4})
+        self.assertEqual((pv, jv), ("different", "different"))
+
+    def test_uncapped_identical_is_identical_on_both(self):
+        rows = [["id", "v"]] + [[str(i), str(i)] for i in range(1, 11)]
+        pv, jv, _, _ = self._run(rows, rows, {"MAX_ROWS": 50})
+        self.assertEqual((pv, jv), ("identical", "identical"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
