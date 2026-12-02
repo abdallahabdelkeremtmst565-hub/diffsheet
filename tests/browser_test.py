@@ -95,7 +95,15 @@ try:
             z.writestr("xl/_rels/workbook.xml.rels", b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x" Target="worksheets/sheet1.xml"/></Relationships>')
             z.writestr("xl/worksheets/sheet1.xml", ("<worksheet xmlns=\"%s\"><sheetData>" % M + "".join(parts) + "</sheetData></worksheet>").encode())
         return buf.getvalue()
-    payloads = {"old.xlsx": xlsx_openpyxl(OLD_ROWS), "new.xlsx": xlsx_openpyxl(NEW_ROWS), "old_stored.xlsx": xlsx_inline(OLD_ROWS), "two_sheets.xlsx": xlsx_two_sheets(), "mixed.xlsx": xlsx_mixed_width()}
+    def xlsx_broken_method():   # the v0.1.13 malformed-xlsx fixture: compression method 99, same corruption as FuzzZipErrors in test.py
+        raw = bytearray(xlsx_openpyxl([["id", "v"], ["1", "x"]]))
+        loc, cen = raw.find(b"PK\x03\x04"), raw.find(b"PK\x01\x02")
+        raw[loc + 8] = 99; raw[cen + 10] = 99
+        return bytes(raw)
+    def xlsx_ragged():   # rows of 3, 1 and 2 cells: the ragged-row parity fixture (py twin: class V0113 in test.py)
+        return xlsx_inline([["a", "b", "c"], ["1"], ["2", "x"]])
+    payloads = {"old.xlsx": xlsx_openpyxl(OLD_ROWS), "new.xlsx": xlsx_openpyxl(NEW_ROWS), "old_stored.xlsx": xlsx_inline(OLD_ROWS), "two_sheets.xlsx": xlsx_two_sheets(), "mixed.xlsx": xlsx_mixed_width(),
+                "long_ss.xlsx": xlsx_openpyxl([["id", "v"], ["1", "y" * 6000]]), "broken_method.xlsx": xlsx_broken_method(), "ragged.xlsx": xlsx_ragged()}
     b64 = {k: base64.b64encode(v).decode() for k, v in payloads.items()}
     send("Page.addScriptToEvaluateOnNewDocument", {"source": "window.__B64 = " + json.dumps(b64) + ";"})   # in place before any page script runs
     send("Page.navigate", {"url": "file://" + os.path.join(HERE, "selftest.html")})
