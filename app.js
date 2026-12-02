@@ -360,6 +360,38 @@ function columnDecimalComma(vals) {
   return false;
 }
 
+// cleanNum mirrors numparse.clean EXACTLY: the canonical text num()/num_eu() parses. bigInt_ keeps
+// integers with more than 15 significant digits exact as BigInt - a double would lie (9007199254740993 reads as ...992).
+function cleanNum(v, dc) {
+  let s = String(v).replace(/\$/g, "").trim();
+  if (!s.includes(",")) return s;
+  let mant = s, exp = "";
+  if (s.toLowerCase().includes("e")) {
+    const i = s.toLowerCase().indexOf("e");
+    const head = s.slice(0, i), tail = s.slice(i + 1);
+    if (!/^[+-]?\d+$/.test(tail)) return s;   // no clean exponent: leave the text untouched
+    mant = head; exp = "e" + tail;
+  }
+  if (dc) {
+    if (mant.includes(".") && mant.lastIndexOf(".") > mant.lastIndexOf(","))
+      return /^[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?$/.test(mant) ? mant.replace(/,/g, "") + exp : s;   // a US shape stays US
+    if (mant.includes(".") && !/^[+-]?[1-9]\d{0,2}(\.\d{3})+,\d+$/.test(mant)) return s;
+    return (mant.includes(".") || /^[+-]?\d+,\d+$/.test(mant)) ? mant.replace(/\./g, "").replace(/,/g, ".") + exp : s;
+  }
+  if (mant.includes(".") && mant.lastIndexOf(",") > mant.lastIndexOf("."))
+    return /^[+-]?[1-9]\d{0,2}(\.\d{3})+,\d+$/.test(mant) ? mant.replace(/\./g, "").replace(/,/g, ".") + exp : s;
+  if (/^[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?$/.test(mant)) return mant.replace(/,/g, "") + exp;
+  if (/^[+-]?\d+,\d+$/.test(mant)) return mant.replace(/,/g, ".") + exp;
+  return s;
+}
+function bigInt_(raw, dc) {
+  const s = String(raw).trim();
+  if (!s) return null;
+  const t = cleanNum(s, dc);
+  if (!/^[+-]?\d+$/.test(t)) return null;
+  if ((t.replace(/^[+-]/, "").replace(/^0+/, "") || "0").length <= 15) return null;
+  return BigInt(t);
+}
 // ---------- table + diff ----------
 function readTable(name, grid, note) {
   if (!grid.length) throw new Error(name + ": empty table");
@@ -404,7 +436,7 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
       throw new Error(`key column '${k}' not found in the ${label} file (columns: ${shown})`);
     }
   if (keys.some(k => ignore.includes(k))) throw new Error("key columns cannot be ignored: " + keys.filter(k => ignore.includes(k)).join(", "));
-  const oi = {}, ni = {};
+  const oi = Object.create(null), ni = Object.create(null);   // null-prototype: a header named 'constructor' must not hit the Object prototype
   oldT.cols.forEach((c, i) => oi[c] = i); newT.cols.forEach((c, i) => ni[c] = i);
   const addedCols = newT.cols.filter(c => !(c in oi) && !ignore.includes(c));
   const removedCols = oldT.cols.filter(c => !(c in ni) && !ignore.includes(c));
@@ -421,12 +453,14 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
   const om = keymap(oldT, oi, "old"), nm = keymap(newT, ni, "new");
   const added = [...nm.keys()].filter(k => !om.has(k));
   const removed = [...om.keys()].filter(k => !nm.has(k));
-  const parsed = {}, dcCols = [];
+  const parsed = Object.create(null), exact = Object.create(null), dcCols = [], precCols = [];   // null-prototype maps: a header named 'constructor' or 'toString' must never hit the Object prototype (crash)
   for (const c of common) {
     const o = parseColumn(oldT.body.map(r => r[oi[c]]), decimal);
     const n = parseColumn(newT.body.map(r => r[ni[c]]), decimal);
     parsed[c] = [o.parsed, n.parsed];
     if (o.dc || n.dc) dcCols.push(c);
+    const eov = oldT.body.map(r => bigInt_(r[oi[c]], o.dc)), env = newT.body.map(r => bigInt_(r[ni[c]], n.dc));
+    if (eov.some(x => x !== null) || env.some(x => x !== null)) { exact[c] = [eov, env]; precCols.push(c); }   // a >15-digit integer: exact comparison
   }
   const changed = [];
   for (const k of nm.keys()) {
@@ -435,7 +469,19 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
     for (const c of common) {
       const aRaw = orow[oi[c]], bRaw = nrow[ni[c]];
       const a = parsed[c][0][om.get(k)], b = parsed[c][1][nm.get(k)];
-      if (a !== null && b !== null) {
+      let ea = null, eb = null;
+      if (c in exact) { ea = exact[c][0][om.get(k)]; eb = exact[c][1][nm.get(k)]; }
+      if (ea !== null || eb !== null) {   // a >15-digit integer: exact comparison, the float would lie
+        if (ea !== null && eb !== null) {
+          const dd = ea > eb ? ea - eb : eb - ea;
+          if (dd <= BigInt(Math.max(0, Math.floor(tolerance)))) continue;   // integers: a fractional tolerance changes nothing at this scale
+          cells.push({ col: c, old: aRaw, new: bRaw, delta: (eb - ea).toString() });   // a string: JSON cannot hold a BigInt, a Number would lose digits
+        } else {
+          if (aRaw === bRaw) continue;
+          if (aRaw.trim() === "" && bRaw.trim() === "") continue;
+          cells.push({ col: c, old: aRaw, new: bRaw, delta: null });
+        }
+      } else if (a !== null && b !== null) {
         if (Math.abs(a - b) <= tolerance) continue;
         cells.push({ col: c, old: aRaw, new: bRaw, delta: b - a });
       } else {
@@ -456,7 +502,7 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
   }
   return { keys, tolerance, ignore, decimal, oldRows: oldT.body.length, newRows: newT.body.length,
     added: added.map(k => [k, newT.body[nm.get(k)]]), removed: removed.map(k => [k, oldT.body[om.get(k)]]),
-    changed, addedCols, removedCols, oldCols: oldT.cols, newCols: newT.cols, dcCols,
+    changed, addedCols, removedCols, oldCols: oldT.cols, newCols: newT.cols, dcCols, precisionCols: precCols,
     notes: oldT.notes.concat(newT.notes) };
 }
 const keyText = k => JSON.parse(k).join(" | ");   // keys are JSON-encoded part arrays (unambiguous; no separator trickery)
@@ -493,6 +539,7 @@ function buildReportBody(d, oldName, newName, forFile) {
     + `<br>Made ${new Date().toISOString().slice(0, 16).replace("T", " ")} by DiffSheet &middot; ${d.oldRows.toLocaleString()} rows old, ${d.newRows.toLocaleString()} rows new</p>`;
   for (const n of d.notes) h += `<p class="warn">${esc(n)}</p>`;
   if (d.dcCols.length) h += `<p class="warn">These columns were read with a comma as the decimal mark (for example 1,25 = 1.25): ${esc(d.dcCols.join(", "))}. If that is wrong, rerun with the decimal mark set to dot or comma.</p>`;
+  if (d.precisionCols.length) h += `<p class="warn">Integers with more than 15 digits were compared exactly (a float would lose digits) in: ${esc(d.precisionCols.join(", "))}.</p>`;
   if (!different) {
     if (d.notes.some(n => n.includes("TRUNCATED:")))   // any cap-driven truncation can hide a difference
       h += `<p class="warn"><b>Unclear:</b> no difference in the loaded data, but the notes above list data that was not loaded - a difference past the loaded part would not be seen. The files may differ.</p>`;
@@ -510,8 +557,14 @@ function buildReportBody(d, oldName, newName, forFile) {
       + shown.map(ch => ch.cells.map(cell => {
           let delta = "";
           if (cell.delta !== null) {
-            const cls = cell.delta > 0 ? "pos" : "neg", sign = cell.delta > 0 ? "+" : "-";
-            delta = `<span class="delta ${cls}">${sign}${esc(fmtNum(Math.abs(cell.delta)))}</span>`;
+            if (typeof cell.delta === "string") {   // an exact big-int delta: every digit shown, no Number anywhere near it
+              const neg = cell.delta.startsWith("-");
+              const grouped = (neg ? cell.delta.slice(1) : cell.delta).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+              delta = `<span class="delta ${neg ? "neg" : "pos"}">${neg ? "-" : "+"}${esc(grouped)}</span>`;
+            } else {
+              const cls = cell.delta > 0 ? "pos" : "neg", sign = cell.delta > 0 ? "+" : "-";
+              delta = `<span class="delta ${cls}">${sign}${esc(fmtNum(Math.abs(cell.delta)))}</span>`;
+            }
           }
           const noCol = '<span class=mut>(no such column)</span>';   // one-sided column: say so, never blank
           return `<tr><td><span class=key>${esc(keyText(ch.key))}</span></td><td>${esc(cell.col)}</td><td class=c>${cell.old !== null ? esc(cell.old) : noCol}</td><td class=c>${cell.new !== null ? esc(cell.new) : noCol}</td><td>${delta}</td></tr>`;
