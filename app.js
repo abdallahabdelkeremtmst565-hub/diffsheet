@@ -360,6 +360,16 @@ function readTable(name, grid, note) {
     }
     used.add(h); cols.push(h);
   });
+  const widest = grid.slice(1).reduce((m, r) => Math.max(m, r.length), 0);
+  if (widest > cols.length) {   // ragged rows: WIDEN with generated names - the extra cells are data, never silently sliced away
+    const ragged = grid.slice(1).filter(r => r.length > cols.length).length;
+    for (let k = cols.length + 1; k <= widest; k++) {
+      let name = `col_${k}`, n = 2;
+      while (used.has(name)) { name = `col_${k}_${n}`; n++; }
+      used.add(name); cols.push(name);
+    }
+    notes.push(`${ragged} row(s) had more cells than the header; the table widened to ${cols.length} columns and kept every extra cell (new columns named col_*).`);
+  }
   const body = grid.slice(1).map(r => { const row = r.slice(0, cols.length); while (row.length < cols.length) row.push(""); return row; });
   return { cols, body, notes };
 }
