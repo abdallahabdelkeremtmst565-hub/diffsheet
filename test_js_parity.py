@@ -12,6 +12,14 @@ def _importable(mod):
     except ImportError: return False
 
 
+def _dep_gate(ok, what):
+    """CI must never SILENTLY skip a parity/browser test (Pally v0.1.17): with DS_REQUIRE_BROWSER_TESTS=1 a missing
+    dependency raises at decoration time, failing the whole run instead of letting the class skip green."""
+    if not ok and os.environ.get("DS_REQUIRE_BROWSER_TESTS") == "1":
+        raise RuntimeError("DS_REQUIRE_BROWSER_TESTS=1 but " + what + " - a skipped parity/browser test fails CI")
+    return ok
+
+
 HARNESS = r"""
 ;(function () {
   const fs = require("fs");
@@ -36,7 +44,7 @@ def run_js(cases):
         with open(out_p) as f: return json.load(f)
 
 
-@unittest.skipUnless(shutil.which("node"), "node is not installed")
+@unittest.skipUnless(_dep_gate(bool(shutil.which("node")), "node is not installed"), "node is not installed")
 class TestJsParity(unittest.TestCase):
     def test_num_and_num_eu_match_the_browser_copy(self):
         cases = corpus(20261202) + corpus(99)[:2000]   # 22k fuzz cases, deterministic
@@ -77,7 +85,7 @@ HARNESS2 = r"""
 """
 
 
-@unittest.skipUnless(shutil.which("node"), "node is not installed")
+@unittest.skipUnless(_dep_gate(bool(shutil.which("node")), "node is not installed"), "node is not installed")
 class TestJsDedupAndKeys(unittest.TestCase):
     """The header-dedup and composite-key fixes must behave identically in the browser copy (Pally v0.1.6 blocker)."""
 
@@ -115,7 +123,7 @@ class TestJsDedupAndKeys(unittest.TestCase):
         self.assertEqual(js["oneSided"], [[d.key_text(c["key"]), [[x["col"], x["old"], x["new"]] for x in c["cells"]]] for c in pyo["changed"]])
 
 
-@unittest.skipUnless(shutil.which("node"), "node is not installed")
+@unittest.skipUnless(_dep_gate(bool(shutil.which("node")), "node is not installed"), "node is not installed")
 class CapNotesParity(unittest.TestCase):
     """With the caps shrunk, the Python and JS loaders must truncate identically and say so with the same note."""
 
@@ -173,7 +181,7 @@ HARNESS_BIGINT = r"""
 """
 
 
-@unittest.skipUnless(shutil.which("node"), "node is not installed")
+@unittest.skipUnless(_dep_gate(bool(shutil.which("node")), "node is not installed"), "node is not installed")
 class TestJsBigIntParity(unittest.TestCase):
     """Pally v0.1.14: >15-digit integers are compared exactly on BOTH copies (int in Python, BigInt in JS) -
     a float would call 9007199254740993 and 9007199254740994 equal. The exact delta must agree digit for digit."""
@@ -200,6 +208,26 @@ class TestJsBigIntParity(unittest.TestCase):
         {"oldG": [["id", "v"], ["1", "1.00000000000000001e5"]], "newG": [["id", "v"], ["1", "100000.000000000001"]]},   # same value, other notation
         {"oldG": [["id", "v"], ["1", "123456789012345678.5"]], "newG": [["id", "v"], ["1", "123456789012345678"]]},   # decimal vs integer at the same scale
         {"oldG": [["id", "v"], ["1", "0.30000000000000004"]], "newG": [["id", "v"], ["1", "0.30000000000000004"]]},
+        # v0.1.17: tolerance applies to the exact-decimal path too (was equality-only: Pally)
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001"]], "newG": [["id", "v"], ["1", "1.0000000000000000"]], "tolerance": 0.01},
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001"]], "newG": [["id", "v"], ["1", "1.0000000000000000"]], "tolerance": 1e-18},
+        {"oldG": [["id", "v"], ["1", "3.141592653589793238462643"]], "newG": [["id", "v"], ["1", "3.1415926535897932384626435"]], "tolerance": 1e-24},   # exact diff 5e-25
+        {"oldG": [["id", "v"], ["1", "3.141592653589793238462643"]], "newG": [["id", "v"], ["1", "3.1415926535897932384626435"]], "tolerance": 1e-26},
+        {"oldG": [["id", "v"], ["1", "9007199254740993"]], "newG": [["id", "v"], ["1", "9007199254740993.5"]], "tolerance": 0.5},   # mixed int/decimal pair
+        {"oldG": [["id", "v"], ["1", "9007199254740993"]], "newG": [["id", "v"], ["1", "9007199254740993.5"]], "tolerance": 0.4},
+        {"oldG": [["id", "v"], ["1", "-1.0000000000000001"]], "newG": [["id", "v"], ["1", "-1.0000000000000002"]], "tolerance": 0.01},
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e-99999"]], "newG": [["id", "v"], ["1", "2.0000000000000002e-99999"]], "tolerance": 0.01},   # both tiny: within any float tol
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e99999"]], "newG": [["id", "v"], ["1", "2.0000000000000002e99999"]], "tolerance": 0.01},   # huge: the diff dwarfs any float tol
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e10000000"]], "newG": [["id", "v"], ["1", "1.0000000000000002e-20000000"]], "tolerance": 0.01},   # astronomical spread: magnitude rule
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e-10000000"]], "newG": [["id", "v"], ["1", "2.0000000000000002e-20000000"]], "tolerance": 0.01},   # both astronomically tiny
+        # v0.1.18: a shared huge exponent must not materialize 10**exponent (cyber: 18s JS block + RangeError / 166MB int + MemoryError in py)
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e400000000"]], "newG": [["id", "v"], ["1", "2.0000000000000002e400000000"]], "tolerance": 1},   # huge, diff dwarfs tol
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e-400000000"]], "newG": [["id", "v"], ["1", "2.0000000000000002e-400000000"]], "tolerance": 1},   # both tiny: tol 1 absorbs them
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e400000000"]], "newG": [["id", "v"], ["1", "1.0000000000000001e400000000"]], "tolerance": 1},   # same huge value: equal
+        # v0.1.17: a 309+ digit exponent overflows parseInt to Infinity in JS - distinct huge exponents must stay distinct
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e" + "9" * 400]], "newG": [["id", "v"], ["1", "1.0000000000000001e" + "8" * 400]]},
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e" + "9" * 400]], "newG": [["id", "v"], ["1", "1.0000000000000001e" + "9" * 400]]},
+        {"oldG": [["id", "v"], ["1", "1.0000000000000001e" + "0" * 100 + "5"]], "newG": [["id", "v"], ["1", "1.0000000000000001e5"]]},   # leading zeros in the exponent canonize away
     ]
 
     def test_big_int_parity(self):
@@ -282,11 +310,9 @@ def _chrome():
 
 def _browser_deps_ready():
     ok = bool(_chrome()) and _importable("websocket") and _importable("openpyxl")
-    if not ok and os.environ.get("DS_REQUIRE_BROWSER_TESTS") == "1":   # CI must never SILENTLY skip these (Pally v0.1.16)
-        raise RuntimeError("DS_REQUIRE_BROWSER_TESTS=1 but the Chrome-gated parity tests cannot run: Chrome, websocket-client or openpyxl is missing")
-    return ok
+    return _dep_gate(ok, "the Chrome-gated parity tests cannot run: Chrome, websocket-client or openpyxl is missing")
 
-@unittest.skipUnless(shutil.which("node"), "node is not installed")
+@unittest.skipUnless(_dep_gate(bool(shutil.which("node")), "node is not installed"), "node is not installed")
 @unittest.skipUnless(_browser_deps_ready(), "needs Chrome + websocket-client + openpyxl (CI browser job)")
 class TestJsXlsxVerdictParity(unittest.TestCase):
     """Pally v0.1.14: with the caps shrunk, the final verdict on XLSX inputs must match between the CLI and the
@@ -401,3 +427,26 @@ class TestJsXlsxVerdictParity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class TestCiGate(unittest.TestCase):
+    """Pally v0.1.17: with DS_REQUIRE_BROWSER_TESTS=1 a missing dependency must FAIL the run, not skip it green
+    (a Node-absent CI run passed with all browser/parity tests skipped)."""
+    def _run(self, extra):
+        import sys as _sys
+        env = dict(os.environ, PATH="/nonexistent-ds-gate", DS_GATE_TEST_INNER="1")   # no node/Chrome; the inner flag stops recursion
+        env.update(extra)
+        return subprocess.run([_sys.executable, "-m", "unittest", "test_js_parity"],
+                              capture_output=True, text=True, env=env,
+                              cwd=os.path.dirname(os.path.abspath(__file__)), timeout=180)
+
+    @unittest.skipIf(os.environ.get("DS_GATE_TEST_INNER"), "inner CI-gate probe run")
+    def test_gate_fails_the_run_when_deps_are_missing(self):
+        r = self._run({"DS_REQUIRE_BROWSER_TESTS": "1"})
+        self.assertNotEqual(r.returncode, 0, "the gate must fail the run, not skip green")
+        self.assertIn("DS_REQUIRE_BROWSER_TESTS", r.stdout + r.stderr)
+
+    @unittest.skipIf(os.environ.get("DS_GATE_TEST_INNER"), "inner CI-gate probe run")
+    def test_without_the_gate_missing_deps_still_skip_quietly(self):
+        r = self._run({})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-2000:])
