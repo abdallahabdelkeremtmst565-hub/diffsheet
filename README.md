@@ -50,11 +50,16 @@ The CLI prints one verdict and the report shows the same call: DIFFERENT (exit 1
 ## Tests
 
 ```
-python3 test.py                  # 30 unit tests (change types, duplicates, reordering, BOM, locales, timing, escaping, exit codes)
+python3 test.py                  # 52 unit tests (change types, duplicates, reordering, BOM, locales, timing, escaping, exit codes, xlsx loaders, parity fixtures)
+python3 test_hard.py             # 10 hostile-input tests (caps, hostile zips, fuzz findings)
+python3 test_numparse.py         # 25 shared number-parser tests (the canonical copy is pinned by sha256)
+python3 test_numparse_diff.py    # 5 seeded differential tests against the locale variants
+python3 test_js_parity.py        # 3 Python-vs-JS parity tests (needs node)
 python3 tests/browser_test.py    # drives the JS page in headless Chrome: JS self-test, demo render, screenshots
+python3 fuzz_targets.py --seconds 60 --seed 1234   # coverage-guided fuzzer over the loaders
 ```
 
-The browser test needs Chrome and `pip install websocket-client`. The JS self-test alone can also be opened directly: `tests/selftest.html` (fixtures are embedded; it prints PASS lines).
+The browser test needs Chrome and `pip install websocket-client`. The JS self-test (`tests/selftest.html`) runs only through `tests/browser_test.py`: its xlsx fixtures are generated fresh there and injected as `window.__B64`, so opening the file directly fails on purpose instead of testing nothing.
 
 ## Files
 
