@@ -1,64 +1,60 @@
-# DiffSheet
+# ReportKit
 
-Key-based diff of two CSV or XLSX files. It matches rows by a key column (or several), and reports added rows, removed rows, changed rows down to the single cell, schema changes (added/removed columns), and numeric deltas. One self-contained HTML report comes out. Everything runs locally; nothing is uploaded.
+Give it a data file, get one self-contained HTML report you can open, print to PDF or email. It checks data quality, draws the charts, and writes the findings in plain English. Two Python files (`reportkit.py` + the shared `numparse.py` number parser), no pip install, nothing leaves your machine. Headers in any alphabet are kept as written, and a first row that looks like data (a summary tab such as `Total,5000`) is kept as data under generated column names, with a note in the report.
 
-Two ways to use it, same rules:
-
-- **CLI** (`diffsheet.py`): Python 3.10+, standard library only, no installs.
-- **Browser page** (`index.html`): pure JavaScript, no libraries, no server. Open the file, pick two files, compare. Files are read in your browser and never leave the device. It even reads XLSX on its own (a small built-in ZIP/inflate reader), so nothing needs a network.
-
-## CLI
+![Report, light](docs/01-report-light.png)
 
 ```
-python3 diffsheet.py old.csv new.xlsx --key id -o report.html
-python3 diffsheet.py a.csv b.csv --key region,sku --tolerance 0.01 --ignore updated_at,notes
-python3 diffsheet.py a.csv b.csv --key id --decimal comma      # force 1,25 = 1.25
+python3 reportkit.py sample/marketing.csv            # writes sample/marketing_report.html
+python3 reportkit.py book.xlsx --sheet Q1 --md       # one sheet, plus a Markdown summary
+python3 reportkit.py doc.docx -o out.html --title "Q1 review"
 ```
 
-- `--key col1,col2` (required): column(s) that identify a row. Must be unique in each file; duplicates stop the run with the offending keys listed.
-- `--tolerance 0.01`: numbers closer than this count as equal (default 0). Deltas are still shown for real changes.
-- `--ignore col1,col2`: skip these columns completely.
-- `--decimal auto|comma|dot`: how to read `1,234` vs `1,25`. Auto decides per column (a full thousands pattern is thousands; anything else is a decimal comma), and the report names every column read as decimal-comma so you can check.
-- `--sheet name`: pick the sheet for XLSX inputs (default: first sheet).
-- Exit code: **1** when the files differ, **0** when identical, **2** on errors (missing key, duplicate keys, unreadable file, report path equal to an input file). Input size is checked before reading; the report is written atomically (never a half-written file, never over an input).
+Inputs: `.csv .tsv .xlsx .docx` (tables) `.json` (list of objects) `.pdf` (text lines). Excel date cells become ISO dates, not serial numbers. PDF import reads text only, never tables: a table inside a PDF becomes plain text lines. Whole numbers keep every digit (64-bit integers, decimals to 15 significant digits; anything longer stays text, with a note). The monthly chart guesses its date column, measure and aggregation and says so; choose them with `--date`, `--measure` and `--agg` (sum, mean, max, min, count). Number parsing auto-detects a decimal-comma locale per column (`1,25` reads as 1.25, `1,234` as 1234); when every value looks like a thousands group but is really decimal, force it with `--decimal comma` (or pin standard parsing with `--decimal dot`). Ambiguous values are never read silently: the report says when `1,234` was read as thousands or as `1.234`, and when `1,25` in a dot-locale column was read with the comma as a decimal mark. A comma that fits no known number pattern (`1,2,3`) is rejected as text with a note, never silently stripped into `123`. A value too small for a float (`1e-400`) stays text with a note instead of becoming `0`. A column that mixes numbers and other values is kept as text and the report names the first value that is not a number.
 
-The text summary goes to stdout; the HTML report has the details: summary counts, schema changes, changed rows with old/new values and signed deltas, then full added and removed rows.
+**PDF needs poppler.** PDF text is read with the `pdftotext` program. Install it first (`sudo apt install poppler-utils` or `brew install poppler`). Without it, PDF files give a clear error and everything else still works. Scanned PDFs have no text and need OCR first. If the conversion fails part-way or is stopped by the 30-second timeout, the report says the text is partial; it never presents partial text as complete. Version: `python3 reportkit.py --version` (also printed in every report).
 
-## What counts as a change
+## What is in the report
 
-- Rows match by key, in any order. Reordered rows or reordered columns are not changes; columns are matched by name.
-- A value present in one file and blank in the other is a change; two different spellings of blank are not.
-- Numbers compare as numbers (both locales read), so `1.25` equals `1,25` under auto; other values compare as exact text.
-- A column that exists in only one file is a schema change, not one change per row.
+- **At a glance**: rows, columns, empty cells, duplicate rows.
+- **Key findings**, in sentences: columns that are mostly empty, exact duplicates, constant columns, unusual values (outside 1.5x the middle range), strongly linked columns (|r| >= 0.6, with a reminder that this is not causation), the dominant category, and the monthly trend of the best measure. A partial first or last month (the data starts or stops mid-month) is detected from day-level dates, drawn as a hollow point with a dashed line, left out of the comparison, and named in the findings. With fewer than two full months, no comparison is made and the report says so.
+- **Columns**: a card per column with a histogram, top values or date range.
+- Light/dark switch, print stylesheet, mobile layout. No JavaScript libraries, no external requests.
+
+| Dark | Mobile |
+|---|---|
+| ![](docs/02-report-dark.png) | ![](docs/03-report-mobile.png) |
+
+A real printed PDF of the sample report is in `docs/marketing_report.pdf`. The sample data is synthetic.
+
+## Safety
+
+- Every value from your file is HTML-escaped. The report has one tiny inline script (theme and print buttons) locked by a CSP hash, no inline handlers, and loads nothing from the network (tests check this).
+- Office files are streamed (no whole-file XML tree), 50 MB cap per part, 200 MB total uncompressed, 5,000 parts, a 100:1 compression-ratio cap, XML with DTDs or entities refused. Limits: 1,000 columns, 200,000 rows, 2,000,000 cells, correlations over the first 20 numeric columns; the report shows a warning when data is cut. NaN, inf, 1e999 and 1_000 are treated as text. A full 200,000-row file peaks around 200 MB of RAM, so the row cap is the practical size limit.
+- PDFs are read through a pipe to `pdftotext`; nothing is written to disk except the report you ask for.
+
+## What gets cut, and how you are told
+
+Every cut is reported in a yellow box at the top of the report (and nothing is cut silently): more than 200,000 rows, more than 2,000,000 cells, more than 1,000 columns (or 1,000 distinct JSON keys), more than 300 columns profiled, cells over 5,000 characters, sheets or tables beyond 50, PDF text beyond 20 MB, partial PDF conversions. Input files over 50 MB are refused before they are read.
+
+Ragged CSV rows (more cells than the header) are never dropped: the report widens to the widest row, names the new columns `col_*`, and says so. A spreadsheet cell past column 1,000 is skipped with a note, never an error.
+
+The report embeds the source file name and the data itself (it is a self-contained HTML file). Pass `--hide-name` to keep the file name out of the report; the data is the report, so share it only where the data may go. A forced `--decimal dot` is strict: decimal-comma shapes like `1,25` stay text with a note instead of being re-read as `1.25` (auto mode still reads them, also with a note). The contract: the strictness is ReportKit's own, layered on top of the shared parser - `numparse.py` stays byte-identical across DataLens, ReportKit and DiffSheet and keeps its locale-auto behavior; only a forced `--decimal dot` in ReportKit refuses decimal-comma shapes (`1,25`, `0,001`).
 
 ## Limits
 
-- Inputs are capped at 50 MB per file, 200,000 rows, 2,000,000 cells, 1,000 columns, 5,000 characters per cell. Anything cut is named in the report, never silent.
-- Each report section shows at most 1,000 rows and says so; the summary counts always cover everything.
-- Duplicate headers are renamed (`price`, `price_2`, and a header already named `price_2` becomes `price_2_2` - suffixes never collide) with a note. Composite keys compare the key cells as a unit, so any cell text (even control characters) can never fake a key collision.
-- A 100,000-row diff takes about 2 seconds (Python 3.10, ordinary container).
-
-## Screenshots
-
-![Report](docs/01-light-report.svg)
-![Mobile](docs/02-mobile-report.svg)
+- Checks are simple on purpose. Treat them as prompts to look closer.
+- Only the first table or sheet is reported unless you pass `--sheet`.
+- Dates are recognised in ISO form (`2026-03-15`) with a real month and day; `2026-16-01` is treated as text.
 
 ## Tests
 
 ```
-python3 test.py                  # 30 unit tests (change types, duplicates, reordering, BOM, locales, timing, escaping, exit codes)
-python3 tests/browser_test.py    # drives the JS page in headless Chrome: JS self-test, demo render, screenshots
+python3 test.py     # the full suite: large input, spreadsheet, PDF (generated in the test, incl. a real pdftotext timeout), partial months, every truncation warning, byte caps
 ```
 
-The browser test needs Chrome and `pip install websocket-client`. The JS self-test alone can also be opened directly: `tests/selftest.html` (fixtures are embedded; it prints PASS lines).
-
-## Files
-
-- `diffsheet.py` — CLI + diff engine + HTML report
-- `index.html`, `app.js`, `app.css` — the browser page
-- `test.py`, `tests/` — tests and fixtures
-- `sample/` — two small product files to try
+CI (`.github/workflows/ci.yml`) runs the same tests plus the shared number-parser suites (`test_numparse`, `test_numparse_diff`, `test_hard`) on Python 3.10, 3.12 and 3.13 (3.9 cannot be installed on the GitHub runner) with poppler installed, so the PDF tests really run there. Python 3.10+ is required. Locally the PDF tests are skipped when `pdftotext` is missing.
 
 ## License
 
-MIT (see LICENSE). Sample data is synthetic.
+MIT, see [LICENSE](LICENSE). Credits in [NOTICE.md](NOTICE.md).
