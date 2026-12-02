@@ -435,6 +435,7 @@ class TestCiGate(unittest.TestCase):
     def _run(self, extra):
         import sys as _sys
         env = dict(os.environ, PATH="/nonexistent-ds-gate", DS_GATE_TEST_INNER="1")   # no node/Chrome; the inner flag stops recursion
+        env.pop("DS_REQUIRE_BROWSER_TESTS", None)   # the child decides the gate itself via extra; never inherit it from an outer CI run (CI v0.1.19: the no-gate probe failed because the child inherited DS_REQUIRE_BROWSER_TESTS=1)
         env.update(extra)
         return subprocess.run([_sys.executable, "-m", "unittest", "test_js_parity"],
                               capture_output=True, text=True, env=env,
