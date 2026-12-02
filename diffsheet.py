@@ -10,10 +10,10 @@ locally; nothing is uploaded. Standard library only.
   python3 diffsheet.py a.csv b.csv --key region,sku --tolerance 0.01 --ignore updated_at
 Exit code 1 when the files differ, 0 when they are identical, 2 on errors.
 """
-import argparse, csv, datetime, html, io, math, re, sys, zipfile
+import argparse, csv, datetime, html, io, math, os, re, sys, zipfile
 from xml.etree import ElementTree as ET
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 MAX_COLS, MAX_SHEETS = 1000, 50
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
@@ -246,13 +246,15 @@ def read_table(filename, data, sheet=None):
         g = rows_from_csv(data)
     if len(g) < 1: raise ValueError(f"{filename}: empty table")
     notes = [n for n in [getattr(g, "note", "")] if n]
-    cols = []; seen = {}
+    cols = []; used = set()
     for i, h in enumerate(g[0]):
         h = _trim(str(h)) or f"col_{i + 1}"
-        if h in seen:
-            seen[h] += 1; notes.append(f"Column {h!r} appears more than once; the later one is read as {h}_{seen[h]!r}."); h = f"{h}_{seen[h]}"
-        else: seen[h] = 1
-        cols.append(h)
+        if h in used:   # loop until unique: a renamed duplicate must never collide with a real or renamed header
+            base, n = h, 2
+            while f"{base}_{n}" in used: n += 1
+            h = f"{base}_{n}"
+            notes.append(f"Column {base!r} appears more than once; the later one is read as {h!r}.")
+        used.add(h); cols.append(h)
     body = [(r + [""] * (len(cols) - len(r)))[:len(cols)] for r in g[1:]]
     return cols, body, notes
 
@@ -282,12 +284,12 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
     def keymap(cols, rows, idx, label):
         m = {}; dups = []
         for rn, r in enumerate(rows):
-            k = "\x1f".join(r[idx[c]] for c in keys)
+            k = tuple(r[idx[c]] for c in keys)   # a tuple, not a joined string: no separator can collide with cell text
             if k in m:
                 if len(dups) < 10: dups.append(k)
             else: m[k] = rn
         if dups:
-            shown = ", ".join(" / ".join(repr(x) for x in k.split("\x1f")) for k in dups[:5])
+            shown = ", ".join(" / ".join(repr(x) for x in k) for k in dups[:5])
             raise ValueError(f"duplicate key(s) in the {label} file: {shown}{' ...' if len(dups) > 5 else ''}. Keys must be unique; pick more key columns.")
         return m
     om = keymap(oc, orows, oi, "old"); nm = keymap(nc, nrows, ni, "new")
@@ -330,7 +332,7 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
 def is_different(d):
     return bool(d["added"] or d["removed"] or d["changed"] or d["added_cols"] or d["removed_cols"])
 
-def key_text(k): return " | ".join(k.split("\x1f"))
+def key_text(k): return " | ".join(k)   # keys are tuples of the key cells (unambiguous; no separator trickery)
 
 # ---------- HTML report ----------
 CSS = """
@@ -433,13 +435,20 @@ def main(argv=None):
         if not keys: raise ValueError("--key names no columns")
         if not math.isfinite(a.tolerance) or a.tolerance < 0: raise ValueError("--tolerance must be a finite number >= 0")
         ignore = [_trim(c) for c in a.ignore.split(",") if _trim(c)]
+        out_real = os.path.realpath(a.output)
+        if out_real in (os.path.realpath(a.old), os.path.realpath(a.new)):
+            raise ValueError("the report path is one of the input files; writing it would destroy the input: " + a.output)
+        for path in (a.old, a.new):   # check the size BEFORE reading: a huge file never enters memory
+            if os.path.getsize(path) > MAX_INPUT: raise ValueError(f"{path}: larger than {MAX_INPUT // 1024 // 1024} MB")
         with open(a.old, "rb") as f: old_data = f.read()
         with open(a.new, "rb") as f: new_data = f.read()
         old = read_table(a.old, old_data, a.sheet)
         new = read_table(a.new, new_data, a.sheet)
         d = diff_tables(old, new, keys, a.tolerance, ignore, a.decimal)
         d["notes"] = [f"{a.old}: {n}" for n in old[2]] + [f"{a.new}: {n}" for n in new[2]]   # say which file each note belongs to
-        with open(a.output, "w", encoding="utf-8") as f: f.write(render_html(d, a.old, a.new))
+        tmp = a.output + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f: f.write(render_html(d, a.old, a.new))
+        os.replace(tmp, a.output)   # a crash mid-write never leaves a half-written report
     except (ValueError, OSError, zipfile.BadZipFile) as e:
         print("error: " + str(e), file=sys.stderr); return 2
     n_cells = sum(len(c["cells"]) for c in d["changed"])
