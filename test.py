@@ -556,5 +556,153 @@ class V0113(unittest.TestCase):
         self.assertEqual(cols, ["a", "b", "c"])
         self.assertEqual(rows, [["1", "", ""], ["2", "x", ""]])   # short rows padded to the header width, never sliced
 
+
+class V0114BigIntPrecision(unittest.TestCase):
+    """Pally v0.1.14: an integer with more than 15 digits loses digits as a float (9007199254740993 and
+    9007199254740994 both parse to 9007199254740992), so those columns are compared exactly, with a warning."""
+
+    def diff(self, old_rows, new_rows, **kw):
+        import csv as _csv, io as _io
+        def csv(rows):
+            buf = _io.StringIO(); _csv.writer(buf, lineterminator="\n").writerows(rows)
+            return buf.getvalue().encode()
+        to = d.read_table("o.csv", csv(old_rows))
+        tn = d.read_table("n.csv", csv(new_rows))
+        return d.diff_tables(to, tn, ["id"], **kw)
+
+    def test_last_digits_difference_is_seen(self):
+        # 9007199254740993 vs ...994: floats call them equal; the exact compare must not
+        r = self.diff([["id", "acct"], ["1", "9007199254740993"]], [["id", "acct"], ["1", "9007199254740994"]])
+        self.assertTrue(d.is_different(r))
+        cell = r["changed"][0]["cells"][0]
+        self.assertEqual((cell["col"], cell["old"], cell["new"], cell["delta"]), ("acct", "9007199254740993", "9007199254740994", 1))
+        self.assertIsInstance(cell["delta"], int)
+        self.assertEqual(r["precision_cols"], ["acct"])
+
+    def test_identical_big_ints_are_identical(self):
+        r = self.diff([["id", "acct"], ["1", "9007199254740993"]], [["id", "acct"], ["1", "9007199254740993"]])
+        self.assertFalse(d.is_different(r))
+        self.assertEqual(r["precision_cols"], ["acct"])   # exact comparison still engaged (and disclosed)
+
+    def test_grouped_and_plain_big_ints_match(self):
+        r = self.diff([["id", "acct"], ["1", "9007199254740993"]], [["id", "acct"], ["1", "9,007,199,254,740,993"]])
+        self.assertFalse(d.is_different(r))
+
+    def test_eu_dot_grouped_integer_stays_text(self):
+        # "9.007.199.254.740.993": numparse refuses dot-only groups (no decimal comma) as ambiguous, so the exact
+        # path refuses it too and the raw text compare still catches the difference - no float ever gets to lie
+        r = self.diff([["id", "acct"], ["1", "9.007.199.254.740.993"]], [["id", "acct"], ["1", "9.007.199.254.740.994"]], decimal="comma")
+        self.assertTrue(d.is_different(r))
+        self.assertEqual(r["changed"][0]["cells"][0]["delta"], None)
+        self.assertEqual(r["precision_cols"], [])
+
+    def test_tolerance_applies_to_big_ints(self):
+        old = [["id", "acct"], ["1", "9007199254740993"]]
+        new = [["id", "acct"], ["1", "9007199254740995"]]
+        self.assertFalse(d.is_different(self.diff(old, new, tolerance=2)))
+        self.assertTrue(d.is_different(self.diff(old, new, tolerance=1)))
+
+    def test_fifteen_digits_stay_on_the_float_path(self):
+        r = self.diff([["id", "acct"], ["1", "999999999999999"]], [["id", "acct"], ["1", "999999999999998"]])
+        self.assertEqual(r["precision_cols"], [])   # exactly representable: no warning, no exact path
+        self.assertTrue(d.is_different(r))
+
+    def test_big_int_against_blank_or_text(self):
+        # exact path with only one side an integer: same cell-compare rules as the rest - equal raw text is not a
+        # change, data against blank is a change (delta None: no exact number on both sides)
+        r = self.diff([["id", "acct"], ["1", "9007199254740993"]], [["id", "acct"], ["1", "9007199254740993"]])
+        self.assertFalse(d.is_different(r))
+        for other in ("", "  ", "pending"):
+            r = self.diff([["id", "acct"], ["1", "9007199254740993"]], [["id", "acct"], ["1", other]])
+            self.assertTrue(d.is_different(r), other)
+            self.assertEqual(r["changed"][0]["cells"][0]["delta"], None)
+
+    def test_html_shows_exact_delta_and_warning(self):
+        r = self.diff([["id", "acct"], ["1", "10000000000000000"]], [["id", "acct"], ["1", "9007199254740993"]])
+        self.assertEqual(r["changed"][0]["cells"][0]["delta"], -992800745259007)
+        html = d.render_html(r, "o.csv", "n.csv")
+        self.assertIn("-992,800,745,259,007", html)   # every digit, grouped - no float noise
+        self.assertIn("Integers with more than 15 digits were compared exactly", html)
+        self.assertIn("acct", html)
+
+    def test_fmt_num_int(self):
+        self.assertEqual(d.fmt_num(-992800745259007), "-992,800,745,259,007")
+        self.assertEqual(d.fmt_num(1), "1")
+
+
+class V0115IntCapAndZipEof(unittest.TestCase):
+    """Cyber v0.1.15: (1) a 4301-5000 digit integer cell must not hit the CPython int-str cap (exit 2) and must
+    stay exact and in parity with the JS BigInt path; (2) a zip part that dies mid-read escapes the reader as a
+    raw EOFError - _read_part/stream_xml convert it to the same clean ValueError as every other reader error."""
+
+    def diff(self, old_rows, new_rows):
+        import csv as _csv, io as _io
+        def b(rows):
+            buf = _io.StringIO(); _csv.writer(buf, lineterminator="\n").writerows(rows)
+            return buf.getvalue().encode()
+        return d.diff_tables(d.read_table("o.csv", b(old_rows)), d.read_table("n.csv", b(new_rows)), ["id"])
+
+    def test_5000_digit_integers_compare_exactly(self):
+        # "9"*4999+"3" vs "9"*4999+"4": over the 4300-digit default cap; a float or a crash would both be wrong
+        r = self.diff([["id", "a"], ["1", "9" * 4999 + "3"]], [["id", "a"], ["1", "9" * 4999 + "4"]])
+        self.assertTrue(d.is_different(r))
+        self.assertEqual(r["changed"][0]["cells"][0]["delta"], 1)
+        self.assertEqual(r["precision_cols"], ["a"])
+        r = self.diff([["id", "a"], ["1", "9" * 5000]], [["id", "a"], ["1", "9" * 5000]])
+        self.assertFalse(d.is_different(r))
+
+    def test_int_cap_fallback_is_exact_text(self):
+        # force the int-str cap down so int() really fails: the canonical-text fallback must still compare exactly
+        import sys
+        if not hasattr(sys, "set_int_max_str_digits"): self.skipTest("interpreter has no int-str cap")
+        old = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(640)
+        try:
+            r = self.diff([["id", "a"], ["1", "9" * 999 + "3"]], [["id", "a"], ["1", "9" * 999 + "3"]])
+            self.assertFalse(d.is_different(r))   # equal past the cap: no false difference
+            r = self.diff([["id", "a"], ["1", "0" * 100 + "9" * 999]], [["id", "a"], ["1", "9" * 999]])
+            self.assertFalse(d.is_different(r))   # leading zeros canonicalize away
+            r = self.diff([["id", "a"], ["1", "9" * 999 + "3"]], [["id", "a"], ["1", "9" * 999 + "4"]])
+            self.assertTrue(d.is_different(r))
+            self.assertIsNone(r["changed"][0]["cells"][0]["delta"])   # no delta digits past the cap
+            r = self.diff([["id", "a"], ["1", "9" * 999]], [["id", "a"], ["1", "12345"]])
+            self.assertTrue(d.is_different(r))   # mixed canonical-text vs plain int
+        finally:
+            sys.set_int_max_str_digits(old)
+
+    def test_zip_part_eof_is_a_clean_value_error(self):
+        # a seekable archive whose medium dies mid-member: zipfile raises a raw EOFError (the cyber crash class);
+        # _read_part and stream_xml must convert it, not leak a traceback
+        import io as _io, zipfile as _zf
+        class BadSector(_io.BytesIO):
+            def __init__(self, data, dead_from, dead_to):
+                super().__init__(data); self.dead_from, self.dead_to = dead_from, dead_to
+            def read(self, n=-1):
+                pos = self.tell()
+                if self.dead_from <= pos < self.dead_to: return b""
+                if n < 0: n = self.dead_from - pos if pos < self.dead_from else -1
+                elif pos < self.dead_from: n = min(n, self.dead_from - pos)
+                return super().read(n)
+        buf = _io.BytesIO()
+        with _zf.ZipFile(buf, "w", _zf.ZIP_DEFLATED) as z:
+            z.writestr("a.txt", "x" * 2000)
+        data = buf.getvalue()
+        info = _zf.ZipFile(_io.BytesIO(data)).infolist()[0]
+        ds = info.header_offset + 30 + len(info.filename) + len(info.extra)
+        z = _zf.ZipFile(BadSector(data, ds + info.compress_size // 2, ds + info.compress_size))
+        try:
+            d._read_part(z, "a.txt")
+        except ValueError as e:
+            self.assertIn("unreadable zip part", str(e))
+        else:
+            self.fail("a mid-part EOF must surface as ValueError")
+        sink = []
+        try:
+            d.stream_xml(z, "a.txt", lambda n, a: None, lambda n: None, lambda s: sink.append(s))
+        except ValueError as e:
+            self.assertIn("unreadable zip part", str(e))
+        else:
+            self.fail("a mid-stream EOF must surface as ValueError")
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
