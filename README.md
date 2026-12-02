@@ -31,6 +31,10 @@ The text summary goes to stdout; the HTML report has the details: summary counts
 - Numbers compare as numbers (both locales read), so `1.25` equals `1,25` under auto; other values compare as exact text.
 - A column that exists in only one file is a schema change, not one change per row.
 
+## Verdicts and exit codes
+
+The CLI prints one verdict and the report shows the same call: DIFFERENT (exit 1) when a difference was found, IDENTICAL (exit 0) when every loaded row, column and key matched, and UNCLEAR (exit 2) when no difference showed in the loaded data but a safety cap cut something off (rows, columns, cells, cell length, or sheets - the notes say which). A truncation can hide a difference, so a truncated comparison is never called IDENTICAL. Exit 2 also covers usage and file errors.
+
 ## Limits
 
 - Inputs are capped at 50 MB per file, 200,000 rows, 2,000,000 cells, 1,000 columns, 5,000 characters per cell. Anything cut is named in the report, never silent.
@@ -40,8 +44,8 @@ The text summary goes to stdout; the HTML report has the details: summary counts
 
 ## Screenshots
 
-![Report](docs/01-light-report.png)
-![Mobile](docs/02-mobile-report.png)
+![Report](docs/01-light-report.svg)
+![Mobile](docs/02-mobile-report.svg)
 
 ## Tests
 
