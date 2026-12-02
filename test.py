@@ -535,5 +535,26 @@ class XlsxRunningWidthTests(unittest.TestCase):
         self.assertEqual([len(r) for r in g], [10, 10])   # header + one wide row
         self.assertEqual(getattr(g, "note", ""), MIXED_NOTE)
 
+class V0113(unittest.TestCase):
+    """Pally v0.1.13 parity fixtures: shared-string clip note, malformed xlsx, ragged rows (JS twins in tests/selftest.html)."""
+
+    def test_shared_string_clip_carries_the_note(self):
+        cols, rows, notes = d.read_table("f.xlsx", xlsx_bytes([["id", "v"], ["1", "y" * 6000]]))   # openpyxl stores it in sharedStrings.xml
+        self.assertIn("TRUNCATED: Cells longer than 5,000 characters were shortened.", " ".join(notes))
+        self.assertEqual(len(rows[0][1]), 5000)
+
+    def test_malformed_xlsx_is_a_clean_value_error(self):   # same corruption as the JS twin's broken_method fixture
+        raw = bytearray(xlsx_bytes([["id", "v"], ["1", "x"]]))
+        for sig, off in ((b"PK\x03\x04", 8), (b"PK\x01\x02", 10)):   # every entry: whichever part is read first fails cleanly
+            i = raw.find(sig)
+            while i != -1: raw[i + off] = 99; i = raw.find(sig, i + 4)
+        with self.assertRaises(ValueError) as cm: d.read_table("f.xlsx", bytes(raw))
+        self.assertIn("not a supported", str(cm.exception))
+
+    def test_ragged_xlsx_padded_like_the_browser(self):   # rows of 3, 1 and 2 cells, same fixture as the JS twin
+        cols, rows, notes = d.read_table("f.xlsx", xlsx_inline_bytes([["a", "b", "c"], ["1"], ["2", "x"]]))
+        self.assertEqual(cols, ["a", "b", "c"])
+        self.assertEqual(rows, [["1", "", ""], ["2", "x", ""]])   # short rows padded to the header width, never sliced
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
