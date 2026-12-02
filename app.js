@@ -248,10 +248,12 @@ function tableFromXlsx(buf, sheetName) {
   const sheet = sheets.find(s => s.name === pick);
   if (!sheet) throw new Error(`sheet '${pick}' not found (available: ${sheets.map(s => s.name).join(", ")})`);
   const path = sheet.path.startsWith("xl/") ? sheet.path : "xl/" + sheet.path;
-  const ss = [];
+  const ss = []; let ssClipped = false;
   if (files.has("xl/sharedStrings.xml")) {
     for (const si of parseXml(read("xl/sharedStrings.xml"), "sharedStrings").getElementsByTagName("si")) {
-      ss.push([...si.getElementsByTagName("t")].map(t => t.textContent).join("").slice(0, MAX_CELL_CHARS));
+      const joined = [...si.getElementsByTagName("t")].map(t => t.textContent).join("");
+      if (joined.length > MAX_CELL_CHARS) ssClipped = true;   // record the clip like the CLI does: a shortened cell can hide a difference
+      ss.push(joined.slice(0, MAX_CELL_CHARS));
       if (ss.length > 1000000) throw new Error("too many shared strings");
     }
   }
@@ -302,7 +304,7 @@ function tableFromXlsx(buf, sheetName) {
   }
   let note = "";   // no sheet-count note here: the page reads one picked sheet, so a big workbook is not truncated
   if (seen > grid.length) note = (note + ` TRUNCATED: Only the first ${(grid.length - 1).toLocaleString()} data rows were loaded (limits: ${MAX_ROWS.toLocaleString()} rows, ${MAX_CELLS.toLocaleString()} cells).`).trim();
-  if (clipped) note = (note + ` TRUNCATED: Cells longer than ${MAX_CELL_CHARS.toLocaleString()} characters were shortened.`).trim();
+  if (clipped || ssClipped) note = (note + ` TRUNCATED: Cells longer than ${MAX_CELL_CHARS.toLocaleString()} characters were shortened.`).trim();
   return { grid, note };
 }
 
