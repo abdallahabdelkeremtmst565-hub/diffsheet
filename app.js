@@ -349,12 +349,16 @@ function columnDecimalComma(vals) {
 // ---------- table + diff ----------
 function readTable(name, grid, note) {
   if (!grid.length) throw new Error(name + ": empty table");
-  const cols = [], seen = {}, notes = note ? [note] : [];
+  const cols = [], used = new Set(), notes = note ? [note] : [];
   grid[0].forEach((h, i) => {
     h = String(h).trim() || `col_${i + 1}`;
-    if (h in seen) { seen[h]++; notes.push(`Column '${h}' appears more than once; the later one is read as '${h}_${seen[h]}'.`); h = `${h}_${seen[h]}`; }
-    else seen[h] = 1;
-    cols.push(h);
+    if (used.has(h)) {   // loop until unique: a renamed duplicate must never collide with a real or renamed header
+      const base = h; let n = 2;
+      while (used.has(`${base}_${n}`)) n++;
+      h = `${base}_${n}`;
+      notes.push(`Column '${base}' appears more than once; the later one is read as '${h}'.`);
+    }
+    used.add(h); cols.push(h);
   });
   const body = grid.slice(1).map(r => { const row = r.slice(0, cols.length); while (row.length < cols.length) row.push(""); return row; });
   return { cols, body, notes };
@@ -384,10 +388,10 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
   const keymap = (t, idx, label) => {
     const m = new Map(), dups = [];
     t.body.forEach((r, rn) => {
-      const k = keys.map(c => r[idx[c]]).join("\u001f");
+      const k = JSON.stringify(keys.map(c => r[idx[c]]));   // JSON encoding of the parts array, not a join: no separator can collide with cell text
       if (m.has(k)) { if (dups.length < 10) dups.push(k); } else m.set(k, rn);
     });
-    if (dups.length) throw new Error(`duplicate key(s) in the ${label} file: ${dups.slice(0, 5).map(k => k.split("\u001f").join(" / ")).join(", ")}. Keys must be unique; pick more key columns.`);
+    if (dups.length) throw new Error(`duplicate key(s) in the ${label} file: ${dups.slice(0, 5).map(k => JSON.parse(k).join(" / ")).join(", ")}. Keys must be unique; pick more key columns.`);
     return m;
   };
   const om = keymap(oldT, oi, "old"), nm = keymap(newT, ni, "new");
@@ -423,7 +427,7 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
     changed, addedCols, removedCols, oldCols: oldT.cols, newCols: newT.cols, dcCols,
     notes: oldT.notes.concat(newT.notes) };
 }
-const keyText = k => k.split("\u001f").join(" | ");
+const keyText = k => JSON.parse(k).join(" | ");   // keys are JSON-encoded part arrays (unambiguous; no separator trickery)
 
 const REPORT_CSS = `
 :root{--bg:#f6f7f9;--card:#fff;--ink:#1a2230;--mut:#5b6472;--line:#e3e6eb;--acc:#2563eb;--add:#0e7a3d;--addbg:#e6f4ec;--del:#b3261e;--delbg:#fbe9e7;--chg:#8a5a00;--chgbg:#fdf3e0}
