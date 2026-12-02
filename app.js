@@ -394,16 +394,16 @@ function bigInt_(raw, dc) {
 }
 function canonDec(t) {   // mirrors _canon_dec in diffsheet.py EXACTLY: equal values canonize equal (1.0 vs 1.00), different ones differ
   const neg = t[0] === "-";
-  let s = t.replace(/^[+-]/, ""), e = 0;
+  let s = t.replace(/^[+-]/, ""), e = 0n;   // BigInt: parseInt overflows to Infinity on a 309+ digit exponent, merging distinct values (cyber v0.1.17)
   const ei = s.toLowerCase().indexOf("e");
-  if (ei >= 0) { e = parseInt(s.slice(ei + 1), 10); s = s.slice(0, ei); }
+  if (ei >= 0) { e = BigInt(s.slice(ei + 1)); s = s.slice(0, ei); }
   let ip = s, fp = "";
   const di = s.indexOf(".");
   if (di >= 0) { ip = s.slice(0, di); fp = s.slice(di + 1); }
-  let digits = (ip + fp).replace(/^0+/, ""); e -= fp.length;
-  const stripped = digits.replace(/0+$/, ""); e += digits.length - stripped.length;
+  let digits = (ip + fp).replace(/^0+/, ""); e -= BigInt(fp.length);
+  const stripped = digits.replace(/0+$/, ""); e += BigInt(digits.length - stripped.length);
   if (!stripped) return "0e0";
-  return (neg ? "-" : "") + stripped + "e" + e;
+  return (neg ? "-" : "") + stripped + "e" + e.toString();
 }
 function bigDec_(raw, dc) {   // a non-integer with more than 15 significant digits: a double rounds it (1.0000000000000001 reads as 1.0)
   const s = String(raw).trim();
@@ -415,6 +415,33 @@ function bigDec_(raw, dc) {   // a non-integer with more than 15 significant dig
   return canonDec(t);
 }
 function exactNum_(raw, dc) { const x = bigInt_(raw, dc); return x !== null ? x : bigDec_(raw, dc); }
+function canonParts(c) {   // "(-)digitse(-)exp" -> [neg, digits, exponent] - mirrors _canon_parts in diffsheet.py EXACTLY
+  const neg = c[0] === "-", s = neg ? c.slice(1) : c, i = s.indexOf("e");
+  return [neg, s.slice(0, i), BigInt(s.slice(i + 1))];
+}
+function exactWithinTol(ea, eb, tolerance) {   // exact |a-b| <= tol, never through a double - mirrors _exact_within_tol EXACTLY (Pally v0.1.17)
+  const ca = typeof ea === "string" ? ea : canonDec(String(ea));
+  const cb = typeof eb === "string" ? eb : canonDec(String(eb));
+  if (ca === cb) return true;   // canonical equality (all that tolerance 0 ever does)
+  if (!isFinite(tolerance)) return tolerance > 0;   // +Infinity absorbs everything (the float path's rule); NaN/negative never match
+  if (!(tolerance > 0)) return false;
+  const [na, da, xa] = canonParts(ca), [nb, db, xb] = canonParts(cb), [, dt, xt] = canonParts(canonDec(String(tolerance)));
+  const adjA = xa + BigInt(da.length), adjB = xb + BigInt(db.length);
+  const sCap = BigInt(4 * (da.length + db.length) + 4000), cap = sCap > 1000000n ? sCap : 1000000n;   // materialization stays proportional to the input
+  if ((xa > xb ? xa - xb : xb - xa) > cap)   // exponent strings 7+ digits: aligning would need 10**(astronomical) - decide by magnitude
+    return adjA < -1000n && adjB < -1000n;   // both below 1e-1000 << the smallest float tolerance; otherwise the larger one dwarfs any float tol
+  const emax = xa > xb ? (xa > xt ? xa : xt) : (xb > xt ? xb : xt);
+  const emin = xa < xb ? (xa < xt ? xa : xt) : (xb < xt ? xb : xt);
+  if (emax - emin > cap) {   // a SHARED huge exponent makes the ALIGNMENT scale, not the gap, astronomical (cyber v0.1.18): never materialize 10n ** (xa - emin)
+    if (xt - (xa > xb ? xa : xb) > BigInt(da.length + db.length) + 1n) return true;   // the tolerance scale dwarfs both operands
+    if ((xa < xb ? xa : xb) - xt > BigInt(dt.length) + 1n) return false;   // both operands dwarf the tolerance
+  }
+  const va = (na ? -1n : 1n) * BigInt(da) * 10n ** (xa - emin);   // aligned to one integer scale: exact on both engines
+  const vb = (nb ? -1n : 1n) * BigInt(db) * 10n ** (xb - emin);
+  const vt = BigInt(dt) * 10n ** (xt - emin);
+  const dd = va > vb ? va - vb : vb - va;
+  return dd <= vt;
+}
 // ---------- table + diff ----------
 function readTable(name, grid, note) {
   if (!grid.length) throw new Error(name + ": empty table");
@@ -500,8 +527,8 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
             const dd = ea > eb ? ea - eb : eb - ea;
             if (dd <= BigInt(Math.max(0, Math.floor(tolerance)))) continue;   // integers: a fractional tolerance changes nothing at this scale
             cells.push({ col: c, old: aRaw, new: bRaw, delta: (eb - ea).toString() });   // a string: JSON cannot hold a BigInt, a Number would lose digits
-          } else {   // a decimal past 15 significant digits or a mixed pair: canonical equality only - a float tolerance means nothing at this scale (v0.1.16), no delta digits
-            if (canonDec(String(ea)) === canonDec(String(eb))) continue;
+          } else {   // a decimal past 15 significant digits or a mixed pair: exact arithmetic, tolerance honored (v0.1.17), no delta digits at this scale
+            if (exactWithinTol(ea, eb, tolerance)) continue;
             cells.push({ col: c, old: aRaw, new: bRaw, delta: null });
           }
         } else {
