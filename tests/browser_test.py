@@ -160,7 +160,7 @@ try:
         txt = js("document.querySelector('#result').textContent") or ""
         if "9007199254740994" in txt: break
         time.sleep(0.25)
-    check("file picker: big-int difference seen through the real input path", "9007199254740994" in txt and "Integers with more than 15 digits" in txt)
+    check("file picker: big-int difference seen through the real input path", "9007199254740994" in txt and "Numbers with more than 15 significant digits" in txt)
 finally:
     proc.terminate()
 print("problems:", "none" if not FAILED else FAILED)
