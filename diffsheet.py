@@ -13,7 +13,7 @@ Exit code 1 when the files differ, 0 when they are identical, 2 on errors.
 import argparse, csv, datetime, html, io, math, os, re, sys, tempfile, zipfile, zlib
 from xml.etree import ElementTree as ET
 
-__version__ = "0.1.15"
+__version__ = "0.1.16"
 
 MAX_COLS, MAX_SHEETS = 1000, 50
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
@@ -202,8 +202,7 @@ def _sheet_grid(z, path, ss, date_styles=frozenset()):
             if i is not None:
                 val = "".join(st["buf"])[:5000]
                 if st["t"] == "s":
-                    try: val = ss[int(val)]
-                    except (ValueError, IndexError): val = ""
+                    val = ss[int(val)] if re.fullmatch(r"[0-9]+", val) and int(val) < len(ss) else ""   # an invalid reference (negative, non-integer, out of range) is empty - never Python's wrapped negative index, which FABRICATES the last string (Pally v0.1.16); identical rule in app.js
                 elif st["t"] in (None, "n") and val and st["s"] is not None:
                     try:
                         if int(st["s"]) in date_styles: val = _xl_serial(val)
@@ -255,6 +254,34 @@ def _big_int(raw, dc):
         neg = s.startswith("-")   # text (sign + digits, no leading zeros) - exact equality without any int at all
         digits = s.lstrip("+-").lstrip("0") or "0"
         return ("-" + digits) if neg and digits != "0" else digits
+
+BIGDEC_RE = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+def _canon_dec(s):
+    """A number as canonical sign+digits+exponent text: equal values canonize equal however they were written
+    (1.0 and 1.00 agree; 1.0000000000000001 and 1.0000000000000000 differ). Mirrors canonDec in app.js EXACTLY (Pally v0.1.16)."""
+    neg = s.startswith("-"); s = s.lstrip("+-")
+    mant, _, exp = s.lower().partition("e")
+    e = int(exp) if exp else 0
+    ip, _, fp = mant.partition(".")
+    digits = (ip + fp).lstrip("0"); e -= len(fp)
+    stripped = digits.rstrip("0"); e += len(digits) - len(stripped)
+    if not stripped: return "0e0"
+    return ("-" if neg else "") + stripped + "e" + str(e)
+
+def _big_dec(raw, dc):
+    """A non-integer with more than 15 significant digits: a double rounds it (1.0000000000000001 and 1.0000000000000000
+    both read as 1.0), so it is compared exactly as canonical decimal text, never through float (Pally v0.1.16)."""
+    s = _trim(str(raw))
+    if not s: return None
+    s = npclean(s, dc)
+    if not BIGDEC_RE.fullmatch(s): return None
+    mant = s.lower().split("e")[0].lstrip("+-").replace(".", "")
+    if len(mant.lstrip("0") or "0") <= 15: return None
+    return _canon_dec(s)
+
+def _exact_num(raw, dc):
+    x = _big_int(raw, dc)
+    return x if x is not None else _big_dec(raw, dc)
 
 # ---------- table reading ----------
 def read_table(filename, data, sheet=None):
@@ -339,10 +366,10 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
         nv, nd = parse_column([r[ni[c]] for r in nrows], decimal)
         parsed[c] = (ov, nv)
         if od or nd: dc_notes.append(c)
-        eov = [_big_int(v, od) for v in (r[oi[c]] for r in orows)]
-        env = [_big_int(v, nd) for v in (r[ni[c]] for r in nrows)]
+        eov = [_exact_num(v, od) for v in (r[oi[c]] for r in orows)]
+        env = [_exact_num(v, nd) for v in (r[ni[c]] for r in nrows)]
         if any(x is not None for x in eov) or any(x is not None for x in env):
-            exact[c] = (eov, env); prec_notes.append(c)   # at least one >15-digit integer: this column gets exact comparison
+            exact[c] = (eov, env); prec_notes.append(c)   # at least one >15-significant-digit number: this column gets exact comparison
 
     changed = []
     for k in both:
@@ -357,10 +384,8 @@ def diff_tables(old, new, keys, tolerance=0.0, ignore=(), decimal="auto"):
                     if type(ea) is int and type(eb) is int:
                         if abs(ea - eb) <= int(tolerance): continue   # integers: a fractional tolerance changes nothing at this scale
                         cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": eb - ea})
-                    else:   # at least one side is canonical text (past the int-str cap): exact equality, no delta digits
-                        ca = ea if type(ea) is str else str(ea)
-                        cb = eb if type(eb) is str else str(eb)
-                        if ca == cb: continue
+                    else:   # a decimal past 15 significant digits, a mixed pair, or canonical text past the int-str cap:
+                        if _canon_dec(str(ea)) == _canon_dec(str(eb)): continue   # canonical equality only - a float tolerance means nothing at this scale (v0.1.16), no delta digits
                         cells.append({"col": c, "old": a_raw, "new": b_raw, "delta": None})
                 else:
                     if a_raw == b_raw: continue
@@ -444,7 +469,7 @@ def render_html(d, old_name, new_name):
     if d["dc_cols"]:
         parts.append(f'<p class="warn">These columns were read with a comma as the decimal mark (for example 1,25 = 1.25): {e(", ".join(d["dc_cols"]))}. If that is wrong, rerun with --decimal dot or --decimal comma.</p>')
     if d["precision_cols"]:
-        parts.append(f'<p class="warn">Integers with more than 15 digits were compared exactly (a float would lose digits) in: {e(", ".join(d["precision_cols"]))}.</p>')
+        parts.append(f'<p class="warn">Numbers with more than 15 significant digits were compared exactly (a float would lose digits) in: {e(", ".join(d["precision_cols"]))}.</p>')
     n_cells = sum(len(c["cells"]) for c in d["changed"])
     n_schema = len(d["added_cols"]) + len(d["removed_cols"])
     if not is_different(d):
@@ -533,7 +558,7 @@ def main(argv=None):
     if d["added_cols"]: print("columns added: " + ", ".join(d["added_cols"]))
     if d["removed_cols"]: print("columns removed: " + ", ".join(d["removed_cols"]))
     print("report: " + a.output)
-    if d["precision_cols"]: print("note: integers with more than 15 digits were compared exactly (a float would lose digits) in: " + ", ".join(d["precision_cols"]))
+    if d["precision_cols"]: print("note: numbers with more than 15 significant digits were compared exactly (a float would lose digits) in: " + ", ".join(d["precision_cols"]))
     if is_different(d): print("DIFFERENT"); return 1
     trunc = [n for n in d["notes"] if "TRUNCATED:" in n]   # any cap-driven truncation can hide a difference, so IDENTICAL would be a lie
     if trunc:
