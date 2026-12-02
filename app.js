@@ -287,7 +287,7 @@ function tableFromXlsx(buf, sheetName) {
       if (t === "inlineStr") val = [...c.getElementsByTagName("t")].map(x => x.textContent).join("");
       else { const v = c.getElementsByTagName("v")[0]; val = v ? v.textContent : ""; }
       if (val.length > MAX_CELL_CHARS) { clipped = true; val = val.slice(0, MAX_CELL_CHARS); }
-      if (t === "s") { const n = parseInt(val, 10); val = (n >= 0 && n < ss.length) ? ss[n] : ""; }
+      if (t === "s") { const n = /^[0-9]+$/.test(val) ? parseInt(val, 10) : -1; val = (n >= 0 && n < ss.length) ? ss[n] : ""; }   // an invalid reference (negative, non-integer, out of range) is empty - identical rule in the CLI (Pally v0.1.16)
       else if ((t === null || t === "n") && val && c.getAttribute("s") !== null && dateStyles.has(+c.getAttribute("s"))) val = xlSerial(val);
       if (val !== "") cells[idx] = val;
     }
@@ -392,6 +392,29 @@ function bigInt_(raw, dc) {
   if ((t.replace(/^[+-]/, "").replace(/^0+/, "") || "0").length <= 15) return null;
   return BigInt(t);
 }
+function canonDec(t) {   // mirrors _canon_dec in diffsheet.py EXACTLY: equal values canonize equal (1.0 vs 1.00), different ones differ
+  const neg = t[0] === "-";
+  let s = t.replace(/^[+-]/, ""), e = 0;
+  const ei = s.toLowerCase().indexOf("e");
+  if (ei >= 0) { e = parseInt(s.slice(ei + 1), 10); s = s.slice(0, ei); }
+  let ip = s, fp = "";
+  const di = s.indexOf(".");
+  if (di >= 0) { ip = s.slice(0, di); fp = s.slice(di + 1); }
+  let digits = (ip + fp).replace(/^0+/, ""); e -= fp.length;
+  const stripped = digits.replace(/0+$/, ""); e += digits.length - stripped.length;
+  if (!stripped) return "0e0";
+  return (neg ? "-" : "") + stripped + "e" + e;
+}
+function bigDec_(raw, dc) {   // a non-integer with more than 15 significant digits: a double rounds it (1.0000000000000001 reads as 1.0)
+  const s = String(raw).trim();
+  if (!s) return null;
+  const t = cleanNum(s, dc);
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(t)) return null;
+  const mant = t.toLowerCase().split("e")[0].replace(/^[+-]/, "").replace(".", "");
+  if ((mant.replace(/^0+/, "") || "0").length <= 15) return null;
+  return canonDec(t);
+}
+function exactNum_(raw, dc) { const x = bigInt_(raw, dc); return x !== null ? x : bigDec_(raw, dc); }
 // ---------- table + diff ----------
 function readTable(name, grid, note) {
   if (!grid.length) throw new Error(name + ": empty table");
@@ -459,8 +482,8 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
     const n = parseColumn(newT.body.map(r => r[ni[c]]), decimal);
     parsed[c] = [o.parsed, n.parsed];
     if (o.dc || n.dc) dcCols.push(c);
-    const eov = oldT.body.map(r => bigInt_(r[oi[c]], o.dc)), env = newT.body.map(r => bigInt_(r[ni[c]], n.dc));
-    if (eov.some(x => x !== null) || env.some(x => x !== null)) { exact[c] = [eov, env]; precCols.push(c); }   // a >15-digit integer: exact comparison
+    const eov = oldT.body.map(r => exactNum_(r[oi[c]], o.dc)), env = newT.body.map(r => exactNum_(r[ni[c]], n.dc));
+    if (eov.some(x => x !== null) || env.some(x => x !== null)) { exact[c] = [eov, env]; precCols.push(c); }   // a >15-significant-digit number: exact comparison
   }
   const changed = [];
   for (const k of nm.keys()) {
@@ -471,11 +494,16 @@ function diffTables(oldT, newT, keys, tolerance, ignore, decimal) {
       const a = parsed[c][0][om.get(k)], b = parsed[c][1][nm.get(k)];
       let ea = null, eb = null;
       if (c in exact) { ea = exact[c][0][om.get(k)]; eb = exact[c][1][nm.get(k)]; }
-      if (ea !== null || eb !== null) {   // a >15-digit integer: exact comparison, the float would lie
+      if (ea !== null || eb !== null) {   // a >15-significant-digit number: exact comparison, the float would lie
         if (ea !== null && eb !== null) {
-          const dd = ea > eb ? ea - eb : eb - ea;
-          if (dd <= BigInt(Math.max(0, Math.floor(tolerance)))) continue;   // integers: a fractional tolerance changes nothing at this scale
-          cells.push({ col: c, old: aRaw, new: bRaw, delta: (eb - ea).toString() });   // a string: JSON cannot hold a BigInt, a Number would lose digits
+          if (typeof ea === "bigint" && typeof eb === "bigint") {
+            const dd = ea > eb ? ea - eb : eb - ea;
+            if (dd <= BigInt(Math.max(0, Math.floor(tolerance)))) continue;   // integers: a fractional tolerance changes nothing at this scale
+            cells.push({ col: c, old: aRaw, new: bRaw, delta: (eb - ea).toString() });   // a string: JSON cannot hold a BigInt, a Number would lose digits
+          } else {   // a decimal past 15 significant digits or a mixed pair: canonical equality only - a float tolerance means nothing at this scale (v0.1.16), no delta digits
+            if (canonDec(String(ea)) === canonDec(String(eb))) continue;
+            cells.push({ col: c, old: aRaw, new: bRaw, delta: null });
+          }
         } else {
           if (aRaw === bRaw) continue;
           if (aRaw.trim() === "" && bRaw.trim() === "") continue;
@@ -539,7 +567,7 @@ function buildReportBody(d, oldName, newName, forFile) {
     + `<br>Made ${new Date().toISOString().slice(0, 16).replace("T", " ")} by DiffSheet &middot; ${d.oldRows.toLocaleString()} rows old, ${d.newRows.toLocaleString()} rows new</p>`;
   for (const n of d.notes) h += `<p class="warn">${esc(n)}</p>`;
   if (d.dcCols.length) h += `<p class="warn">These columns were read with a comma as the decimal mark (for example 1,25 = 1.25): ${esc(d.dcCols.join(", "))}. If that is wrong, rerun with the decimal mark set to dot or comma.</p>`;
-  if (d.precisionCols.length) h += `<p class="warn">Integers with more than 15 digits were compared exactly (a float would lose digits) in: ${esc(d.precisionCols.join(", "))}.</p>`;
+  if (d.precisionCols.length) h += `<p class="warn">Numbers with more than 15 significant digits were compared exactly (a float would lose digits) in: ${esc(d.precisionCols.join(", "))}.</p>`;
   if (!different) {
     if (d.notes.some(n => n.includes("TRUNCATED:")))   // any cap-driven truncation can hide a difference
       h += `<p class="warn"><b>Unclear:</b> no difference in the loaded data, but the notes above list data that was not loaded - a difference past the loaded part would not be seen. The files may differ.</p>`;
