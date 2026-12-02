@@ -120,6 +120,39 @@ try {
   { const g = tableFromXlsx(b64bytes(B64["ragged.xlsx"]));   // rows of 3, 1 and 2 cells
     const rt = readTable("r.xlsx", g.grid, g.note);
     t("xlsx ragged rows: padded like the CLI", JSON.stringify(rt.cols) === '["a","b","c"]' && JSON.stringify(rt.body) === '[["1","",""],["2","x",""]]'); }
+  // v0.1.14: >15-digit integers are compared exactly as BigInt - a float calls 9007199254740993 and ...994 equal
+  { const bo = readTable("o.csv", parseCSV("id,acct\n1,9007199254740993\n").grid, "");
+    const bn = readTable("n.csv", parseCSV("id,acct\n1,9007199254740994\n").grid, "");
+    const dd = diffTables(bo, bn, ["id"], 0, [], "auto");
+    t("big-int last-digit difference seen (v0.1.14)", dd.changed.length === 1 && dd.changed[0].cells[0].delta === "1");
+    t("big-int precision column disclosed (v0.1.14)", dd.precisionCols.join(",") === "acct");
+    const body = buildReportBody(dd, "o.csv", "n.csv", true);
+    t("big-int warning + exact delta in report (v0.1.14)", body.includes("+1") && body.includes("Integers with more than 15 digits"));
+    const same = diffTables(bo, readTable("s.csv", parseCSV("id,acct\n1,9007199254740993\n").grid, ""), ["id"], 0, [], "auto");
+    t("identical big ints: no change (v0.1.14)", same.changed.length === 0); }
+  { const bo = readTable("o.csv", parseCSV("id,constructor\n1,9007199254740993\n").grid, "");   // a header named 'constructor' must never hit the Object prototype
+    const bn = readTable("n.csv", parseCSV("id,constructor\n1,9007199254740994\n").grid, "");
+    t("header 'constructor' compares fine (v0.1.14)", diffTables(bo, bn, ["id"], 0, [], "auto").changed.length === 1); }
+  // v0.1.14: xlsx cap verdicts (same fixtures and expectations as TestJsXlsxVerdictParity, which compares them with the CLI)
+  const xlsxVerdict = (o64, n64, caps) => {
+    window.DIFFSHEET_CAPS = capsWith(caps);
+    const g1 = tableFromXlsx(b64bytes(o64)), g2 = tableFromXlsx(b64bytes(n64));
+    const t1 = readTable("o.xlsx", g1.grid, g1.note), t2 = readTable("n.xlsx", g2.grid, g2.note);
+    const dd = diffTables(t1, t2, ["id"], 0, [], "auto");
+    resetCaps();
+    const different = !!(dd.added.length || dd.removed.length || dd.changed.length || dd.addedCols.length || dd.removedCols.length);
+    return different ? "different" : (dd.notes.some(x => x.includes("TRUNCATED:")) ? "unclear" : "identical");
+  };
+  t("xlsx cap verdict: difference past the cap is Unclear (v0.1.14)", xlsxVerdict(B64["cap_base.xlsx"], B64["cap_past.xlsx"], { MAX_ROWS: 4 }) === "unclear");
+  t("xlsx cap verdict: difference inside the cap is Different (v0.1.14)", xlsxVerdict(B64["cap_base.xlsx"], B64["cap_in.xlsx"], { MAX_ROWS: 4 }) === "different");
+  t("xlsx cap verdict: uncapped identical is Identical (v0.1.14)", xlsxVerdict(B64["cap_base.xlsx"], B64["cap_base.xlsx"], { MAX_ROWS: 50 }) === "identical");
+  { const big = "9".repeat(4999);   // v0.1.15: 5000-digit integers stay exact in the browser too (BigInt has no int-str cap)
+    const bo = readTable("o.csv", parseCSV("id,a\n1," + big + "3\n").grid, "");
+    const bn = readTable("n.csv", parseCSV("id,a\n1," + big + "4\n").grid, "");
+    const dd = diffTables(bo, bn, ["id"], 0, [], "auto");
+    t("5000-digit integer difference seen (v0.1.15)", dd.changed.length === 1 && dd.changed[0].cells[0].delta === "1");
+    const same = diffTables(bo, readTable("s.csv", parseCSV("id,a\n1," + big + "3\n").grid, ""), ["id"], 0, [], "auto");
+    t("5000-digit identical integers: no change (v0.1.15)", same.changed.length === 0); }
 } catch (e) {
   lines.push("FAIL exception: " + (e && e.message));
 }
