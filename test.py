@@ -84,7 +84,8 @@ class DiffTests(unittest.TestCase):
         r = self.diff(new_text="id,name,price,qty,tax\n1,apple,1.25,10,0.1\n2,banana,0.50,20,0.1\n3,cherry,3.00,5,0.2\n")
         self.assertEqual(r["added_cols"], ["tax"])
         self.assertEqual(r["removed_cols"], [])
-        self.assertEqual(r["changed"], [])   # a column only in the new file is a schema change, not 3 changed rows
+        self.assertEqual(len(r["changed"]), 3)   # v0.1.10 (Pally): one-sided column values show in row details instead of "0 changed rows"
+        self.assertEqual([(c["col"], c["old"], c["new"]) for c in r["changed"][0]["cells"]], [("tax", None, "0.1")])
 
     def test_schema_removed_column(self):
         r = self.diff(new_text="id,name,price\n1,apple,1.25\n2,banana,0.50\n3,cherry,3.00\n")
@@ -420,6 +421,34 @@ class PallyV019(unittest.TestCase):
         r = d.diff_tables(old, new, ["a"])
         self.assertEqual(r["changed"][0]["cells"][0]["col"], "col_3")   # the widened column diffs by name
         self.assertEqual((r["changed"][0]["cells"][0]["old"], r["changed"][0]["cells"][0]["new"]), ("99", "100"))
+
+
+class PallyV019b(unittest.TestCase):
+    """Pally v0.1.9 blocker: clipped-cell false IDENTICAL + one-sided ragged cells invisible."""
+
+    def test_clipped_cells_never_claim_identical(self):
+        import tempfile, os, contextlib
+        with tempfile.TemporaryDirectory() as td:
+            big_a, big_b = "x" * 5000 + "A", "x" * 5000 + "B"   # differ only past the 5,000-char clip
+            po, pn, pr = os.path.join(td, "o.csv"), os.path.join(td, "n.csv"), os.path.join(td, "r.html")
+            open(po, "w").write("id,v\n1," + big_a + "\n"); open(pn, "w").write("id,v\n1," + big_b + "\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = d.main([po, pn, "--key", "id", "-o", pr])
+            self.assertEqual(rc, 2)   # unclear, never a false IDENTICAL
+            self.assertIn("UNCLEAR", out.getvalue()); self.assertNotIn("IDENTICAL", out.getvalue().replace("UNCLEAR", ""))
+
+    def test_one_sided_ragged_cells_show_values(self):
+        old = d.read_table("o.csv", b"a,b\n1,2,99\n")   # widened: col_3 only in old
+        new = d.read_table("n.csv", b"a,b\n1,2\n")
+        r = d.diff_tables(old, new, ["a"])
+        self.assertEqual(len(r["changed"]), 1)   # not "0 changed rows"
+        cell = [c for c in r["changed"][0]["cells"] if c["col"] == "col_3"]
+        self.assertEqual(len(cell), 1); self.assertEqual((cell[0]["old"], cell[0]["new"]), ("99", None))   # the value is in the row details
+        new2 = d.read_table("n.csv", b"a,b\n1,2,77\n")   # and the mirror: col_3 only in new
+        r2 = d.diff_tables(d.read_table("o.csv", b"a,b\n1,2\n"), new2, ["a"])
+        cell2 = [c for c in r2["changed"][0]["cells"] if c["col"] == "col_3"]
+        self.assertEqual((cell2[0]["old"], cell2[0]["new"]), (None, "77"))
 
 
 if __name__ == "__main__":
