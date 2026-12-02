@@ -757,5 +757,50 @@ class V0116(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:   # over 5000 parts
             d.safe_zip(build([("p%d" % i, b"x") for i in range(5001)]))
         self.assertIn("too many parts", str(cm.exception))
+class V0117(unittest.TestCase):
+    """Pally v0.1.17: tolerance on the exact-decimal path, and no int-str-cap ValueError at any digit count."""
+    def test_canon_dec_oversized_exponents(self):
+        self.assertEqual(d._canon_dec("1e" + "9" * 4300), "1e" + "9" * 4300)   # over the default 4300 cap
+        self.assertEqual(d._canon_dec("1e" + "9" * 6400), "1e" + "9" * 6400)   # over the raised 6400 cap
+        self.assertEqual(d._canon_dec("1.5e" + "9" * 7000), "15e" + d._huge_str(d._huge_int("9" * 7000) - 1))   # exponent arithmetic stays exact at any length
+        self.assertEqual(d._canon_dec("2e-" + "9" * 7000), "2e-" + "9" * 7000)   # negative oversized exponent
+    def test_huge_int_str_round_trip(self):
+        for n in (4300, 6400, 6401, 9000):
+            v = d._huge_int("9" * n); self.assertEqual(d._huge_str(v), "9" * n)
+            self.assertEqual(d._huge_str(-v), "-" + "9" * n)
+        self.assertEqual(d._huge_str(d._huge_int("-0")), "0")
+    def test_exact_within_tol(self):
+        W = d._exact_within_tol
+        self.assertTrue(W("10000000000000001e-16", "1e0", 0.01))   # Pally's case: 1e-16 apart
+        self.assertFalse(W("10000000000000001e-16", "1e0", 1e-18))
+        self.assertTrue(W("10000000000000001e-16", "10000000000000001e-16", 0.0))   # equality still rules at tol 0
+        self.assertFalse(W("10000000000000001e-16", "1e0", 0.0))
+        self.assertTrue(W("3141592653589793238462643e-24", "31415926535897932384626435e-25", 1e-24))   # exact diff 5e-25
+        self.assertFalse(W("3141592653589793238462643e-24", "31415926535897932384626435e-25", 1e-26))
+        self.assertTrue(W("9007199254740993e0", "90071992547409935e-1", 0.5))   # mixed int/decimal pair
+        self.assertFalse(W("9007199254740993e0", "90071992547409935e-1", 0.4))
+        self.assertTrue(W("-10000000000000001e-16", "-10000000000000002e-16", 0.01))   # negatives
+        self.assertTrue(W("10000000000000001e-100016", "20000000000000002e-2000016", 0.01))   # both astronomically tiny
+        self.assertFalse(W("10000000000000001e10000000", "10000000000000002e-20000000", 0.01))   # astronomical spread
+        self.assertTrue(W("1e0", "2e0", float("inf")))   # +inf absorbs, like the float path
+        self.assertFalse(W("1e0", "2e0", float("nan")))   # nan never matches
+    def test_shared_huge_exponent_is_instant(self):   # cyber v0.1.18: was an 18s block + RangeError (JS) / 166MB int + MemoryError (py)
+        import time as _t
+        W = d._exact_within_tol; t0 = _t.monotonic()
+        self.assertFalse(W("10000000000000001e399999984", "20000000000000002e399999984", 1))   # the diff dwarfs tol 1
+        self.assertTrue(W("10000000000000001e-400000016", "20000000000000002e-400000016", 1))   # both astronomically tiny
+        self.assertTrue(W("10000000000000001e399999984", "10000000000000001e399999984", 1))   # identical
+        self.assertTrue(W("10000000000000001e399999984", "20000000000000002e399999984", float("inf")))
+        self.assertLess(_t.monotonic() - t0, 20)   # the old code needed 90s+ and 166MB here; the margin rules answer without materializing
+    def test_indecisive_margin_still_materializes_exactly(self):
+        W = d._exact_within_tol   # xt close to the operands' scale: no magnitude shortcut, exact aligned arithmetic decides
+        self.assertTrue(W("10000000000000001e-16", "10000000000000002e-16", 1e-16))   # exactly 1e-16 apart, tol == diff
+        self.assertFalse(W("10000000000000001e-16", "10000000000000003e-16", 1e-16))
+    def test_diff_tables_tolerance_on_exact_path(self):
+        old = (["id", "v"], [["1", "1.0000000000000001"]], [])
+        new = (["id", "v"], [["1", "1.0000000000000000"]], [])
+        self.assertEqual(len(d.diff_tables(old, new, ["id"], 0.01)["changed"]), 0)
+        self.assertEqual(len(d.diff_tables(old, new, ["id"], 0.0)["changed"]), 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
