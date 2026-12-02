@@ -102,8 +102,12 @@ try:
         return bytes(raw)
     def xlsx_ragged():   # rows of 3, 1 and 2 cells: the ragged-row parity fixture (py twin: class V0113 in test.py)
         return xlsx_inline([["a", "b", "c"], ["1"], ["2", "x"]])
+    CAP_BASE = [["id", "v"]] + [[str(i), str(i)] for i in range(1, 11)]   # v0.1.14 cap-verdict parity fixtures (py twin: TestJsXlsxVerdictParity)
+    cap_past = [list(r) for r in CAP_BASE]; cap_past[9][1] = "changed"   # past a MAX_ROWS=4 cap
+    cap_in = [list(r) for r in CAP_BASE]; cap_in[1][1] = "changed"       # inside it
     payloads = {"old.xlsx": xlsx_openpyxl(OLD_ROWS), "new.xlsx": xlsx_openpyxl(NEW_ROWS), "old_stored.xlsx": xlsx_inline(OLD_ROWS), "two_sheets.xlsx": xlsx_two_sheets(), "mixed.xlsx": xlsx_mixed_width(),
-                "long_ss.xlsx": xlsx_openpyxl([["id", "v"], ["1", "y" * 6000]]), "broken_method.xlsx": xlsx_broken_method(), "ragged.xlsx": xlsx_ragged()}
+                "long_ss.xlsx": xlsx_openpyxl([["id", "v"], ["1", "y" * 6000]]), "broken_method.xlsx": xlsx_broken_method(), "ragged.xlsx": xlsx_ragged(),
+                "cap_base.xlsx": xlsx_openpyxl(CAP_BASE), "cap_past.xlsx": xlsx_openpyxl(cap_past), "cap_in.xlsx": xlsx_openpyxl(cap_in)}
     b64 = {k: base64.b64encode(v).decode() for k, v in payloads.items()}
     send("Page.addScriptToEvaluateOnNewDocument", {"source": "window.__B64 = " + json.dumps(b64) + ";"})   # in place before any page script runs
     send("Page.navigate", {"url": "file://" + os.path.join(HERE, "selftest.html")})
@@ -137,6 +141,26 @@ try:
     shot = send("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True, "clip": {"x": 0, "y": 0, "width": 390, "height": min(h, 4000), "scale": 1}})
     open(os.path.join(ROOT, "docs", "02-mobile-report.png"), "wb").write(base64.b64decode(shot["data"]))
     print("screenshots: docs/01-light-report.png, docs/02-mobile-report.png")
+
+    # v0.1.14: the real file-picker path (readInput -> parseCSV/tableFromXlsx -> runDiff), driven through CDP
+    # DOM.setFileInputFiles - headless Chrome's supported way to put files on an <input type=file>.
+    old_f = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False); old_f.write("id,acct\n1,9007199254740993\n"); old_f.close()
+    new_f = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False); new_f.write("id,acct\n1,9007199254740994\n"); new_f.close()
+    send("Page.navigate", {"url": "file://" + os.path.join(ROOT, "index.html")})
+    time.sleep(1)
+    doc = send("DOM.getDocument", {"depth": 1})
+    def node_id(sel):
+        return send("DOM.querySelector", {"nodeId": doc["root"]["nodeId"], "selector": sel})["nodeId"]
+    send("DOM.setFileInputFiles", {"files": [old_f.name], "nodeId": node_id("#fileOld")})
+    send("DOM.setFileInputFiles", {"files": [new_f.name], "nodeId": node_id("#fileNew")})
+    js("document.getElementById('compare').click()")
+    deadline = time.time() + 10
+    txt = ""
+    while time.time() < deadline:   # onCompare is async (FileReader): poll for the report
+        txt = js("document.querySelector('#result').textContent") or ""
+        if "9007199254740994" in txt: break
+        time.sleep(0.25)
+    check("file picker: big-int difference seen through the real input path", "9007199254740994" in txt and "Integers with more than 15 digits" in txt)
 finally:
     proc.terminate()
 print("problems:", "none" if not FAILED else FAILED)
