@@ -10,10 +10,10 @@ locally; nothing is uploaded. Standard library only.
   python3 diffsheet.py a.csv b.csv --key region,sku --tolerance 0.01 --ignore updated_at
 Exit code 1 when the files differ, 0 when they are identical, 2 on errors.
 """
-import argparse, csv, datetime, html, io, math, os, re, sys, zipfile
+import argparse, csv, datetime, html, io, math, os, re, sys, tempfile, zipfile, zlib
 from xml.etree import ElementTree as ET
 
-__version__ = "0.1.7"
+__version__ = "0.1.9"
 
 MAX_COLS, MAX_SHEETS = 1000, 50
 MAX_ROW_LOAD, MAX_CELLS, PART_CAP, MAX_SHARED = 200000, 2_000_000, 50 * 1024 * 1024, 1_000_000
@@ -236,7 +236,9 @@ from numparse import num, num_eu, column_decimal_comma, parse_column, _trim   # 
 def read_table(filename, data, sheet=None):
     """Returns (columns, rows, notes list). Headers keep their original text; duplicates get a suffix and a note."""
     if filename.lower().endswith((".xlsx", ".xlsm")):
-        tabs = tables_from_xlsx(data)
+        try: tabs = tables_from_xlsx(data)
+        except (NotImplementedError, RuntimeError, zlib.error) as e:   # zipfile/zlib reject a hostile container with these, not BadZipFile
+            raise ValueError(f"{filename}: not a supported xlsx file: {str(e)[:120]}") from None
         if not tabs: raise ValueError(f"{filename}: no sheets found")
         name = sheet or next(iter(tabs))
         if name not in tabs: raise ValueError(f"{filename}: sheet {name!r} not found (available: {', '.join(tabs)})")
@@ -255,6 +257,14 @@ def read_table(filename, data, sheet=None):
             h = f"{base}_{n}"
             notes.append(f"Column {base!r} appears more than once; the later one is read as {h!r}.")
         used.add(h); cols.append(h)
+    widest = max((len(r) for r in g[1:]), default=0)
+    if widest > len(cols):   # ragged rows: WIDEN with generated names - the extra cells are data, never silently sliced away
+        ragged = sum(1 for r in g[1:] if len(r) > len(cols))
+        for k in range(len(cols) + 1, widest + 1):
+            name, n = f"col_{k}", 2
+            while name in used: name = f"col_{k}_{n}"; n += 1
+            used.add(name); cols.append(name)
+        notes.append(f"{ragged} row(s) had more cells than the header; the table widened to {len(cols)} columns and kept every extra cell (new columns named col_*).")
     body = [(r + [""] * (len(cols) - len(r)))[:len(cols)] for r in g[1:]]
     return cols, body, notes
 
@@ -440,15 +450,23 @@ def main(argv=None):
             raise ValueError("the report path is one of the input files; writing it would destroy the input: " + a.output)
         for path in (a.old, a.new):   # check the size BEFORE reading: a huge file never enters memory
             if os.path.getsize(path) > MAX_INPUT: raise ValueError(f"{path}: larger than {MAX_INPUT // 1024 // 1024} MB")
-        with open(a.old, "rb") as f: old_data = f.read()
-        with open(a.new, "rb") as f: new_data = f.read()
+        def read_capped(path):
+            with open(path, "rb") as f: d = f.read(MAX_INPUT + 1)   # cap the bytes read: a file that grows after the size check is still refused
+            if len(d) > MAX_INPUT: raise ValueError(f"{path}: larger than {MAX_INPUT // 1024 // 1024} MB")
+            return d
+        old_data = read_capped(a.old); new_data = read_capped(a.new)
         old = read_table(a.old, old_data, a.sheet)
         new = read_table(a.new, new_data, a.sheet)
         d = diff_tables(old, new, keys, a.tolerance, ignore, a.decimal)
         d["notes"] = [f"{a.old}: {n}" for n in old[2]] + [f"{a.new}: {n}" for n in new[2]]   # say which file each note belongs to
-        tmp = a.output + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f: f.write(render_html(d, a.old, a.new))
-        os.replace(tmp, a.output)   # a crash mid-write never leaves a half-written report
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(a.output)), prefix=".diffsheet-", suffix=".tmp")   # exclusive, random, same dir: no predictable path for a symlink attack
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(render_html(d, a.old, a.new))
+            os.replace(tmp, a.output)   # a crash mid-write never leaves a half-written report
+        except BaseException:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
     except (ValueError, OSError, zipfile.BadZipFile) as e:
         print("error: " + str(e), file=sys.stderr); return 2
     n_cells = sum(len(c["cells"]) for c in d["changed"])
